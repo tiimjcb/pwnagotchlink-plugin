@@ -34,7 +34,7 @@ from flask import Response, jsonify, send_file, stream_with_context
 
 class PwnagotchLink(plugins.Plugin):
     __author__ = "tiimjcb"
-    __version__ = "1.0.0"
+    __version__ = "0.1.0"
     __license__ = "MIT"
     __description__ = "Companion API with typed SSE stream for PwnagotchLink iOS app"
 
@@ -70,10 +70,11 @@ class PwnagotchLink(plugins.Plugin):
         "backend/forget-token", "update",
         "restart", "reboot", "shutdown", "reset-rpizero2-wifi", "disable-pairing-mode", "disable-pwnagotchi-pairing",
     ))
+    RELEASE_CHANNEL = "production"
     UPDATE_REPOSITORY = "tiimjcb/pwnagotchlink-plugin"
     UPDATE_MAX_BYTES = 2 * 1024 * 1024
     UPDATE_TIMEOUT = 15
-    REGISTER_MIN_APP_MAJOR = 1
+    REGISTER_MIN_APP_MAJOR = 0
     BACKEND_BASE_URL = "https://api.pwnagotch.link"
     BACKEND_HTTP_TIMEOUT = 10
     BACKEND_HANDSHAKE_ATTEMPTS = 3
@@ -508,6 +509,7 @@ class PwnagotchLink(plugins.Plugin):
             if clean_path == "" or clean_path == "ping":
                 face, _ = self._read_ui_values("face", "status")
                 return self._json_response({"ok": True, "face": face, "plugin_version": self.__version__,
+                                            "backend_base_url": self._get_backend_base_url(),
                                             "capabilities": self._stream_capabilities()}), 200
 
             if clean_path == "ping-www":
@@ -588,6 +590,7 @@ class PwnagotchLink(plugins.Plugin):
                     "wlan_detected": any(i.get("is_wireless") for i in network_interfaces),
                     "pwnagotchi_version": self._get_pwnagotchi_version(),
                     "plugin_version": self.__version__,
+                    "backend_base_url": self._get_backend_base_url(),
                     "enabled_plugins_count": self._get_enabled_plugins_count(),
                     "gps": self._get_gps_snapshot(),
                     "power_supply_type": self._get_power_supply_type(),
@@ -1361,14 +1364,12 @@ class PwnagotchLink(plugins.Plugin):
                                     "local_mode": False, "has_backend_token": self._has_backend_auth_token()}), 200
 
     def _get_backend_base_url(self):
-        """Return the configured backend base URL used for server enrollment."""
-        try:
-            options = self._get_plugin_options()
-            value = options.get("backend_base_url", self.BACKEND_BASE_URL)
-            return str(value or "").strip().rstrip("/")
-        except Exception:
-            logging.debug("[pwnagotchlink] failed reading backend_base_url", exc_info=True)
-            return str(self.BACKEND_BASE_URL or "").strip().rstrip("/")
+        # A local TOML override must never redirect a release to another backend.
+        return self.BACKEND_BASE_URL
+
+    @property
+    def _backend_token_key(self):
+        return "backend_auth_token" if self.RELEASE_CHANNEL == "production" else "backend_auth_token_preprod"
 
     def _clear_rejected_backend_token(self, token, status, data):
         """Forget the exact rejected token on invalid authentication or confirmed Premium expiry."""
@@ -1383,12 +1384,12 @@ class PwnagotchLink(plugins.Plugin):
     def _has_backend_auth_token(self):
         """Return whether a backend enrollment token is already persisted."""
         identity = self._read_identity_file()
-        return bool(identity.get("backend_auth_token"))
+        return bool(identity.get(self._backend_token_key))
 
     def _get_backend_auth_token(self):
         """Return the backend bearer token persisted during backend enrollment."""
         identity = self._read_identity_file()
-        token = identity.get("backend_auth_token")
+        token = identity.get(self._backend_token_key)
         return str(token) if token else None
 
     def _write_backend_registration_state(self, token):
@@ -1396,11 +1397,11 @@ class PwnagotchLink(plugins.Plugin):
         try:
             with self._lock:
                 identity = self._read_identity_file()
-                identity["backend_auth_token"] = str(token)
+                identity[self._backend_token_key] = str(token)
                 identity["backend_registered_at"] = self._now_ts()
                 self._write_identity_file(identity)
                 saved_identity = self._read_identity_file()
-                return saved_identity.get("backend_auth_token") == str(token)
+                return saved_identity.get(self._backend_token_key) == str(token)
         except Exception:
             logging.exception("[pwnagotchlink] failed writing backend registration state")
             return False
@@ -2091,11 +2092,14 @@ class PwnagotchLink(plugins.Plugin):
     def _handle_update(self, request):
         """Legacy inline ACK or opt-in job; a job ID is never executed twice."""
         payload = self._request_json(request)
-        if not isinstance(payload, dict) or set(payload) - {"tag", "prepare", "request_id"}:
+        if not isinstance(payload, dict) or set(payload) - {"tag", "prepare", "request_id", "channel"}:
+            return self._json_response({"ok": False, "error": "invalid_update_request"}), 400
+        channel = payload.get("channel", self.RELEASE_CHANNEL)
+        if channel not in ("production", "preprod"):
             return self._json_response({"ok": False, "error": "invalid_update_request"}), 400
         tag = payload.get("tag")
         if tag is not None and (not isinstance(tag, str) or not re.fullmatch(
-                r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", tag)):
+                r"v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", tag)):
             return self._json_response({"ok": False, "error": "invalid_release_tag"}), 400
         if "prepare" in payload or "request_id" in payload:
             job_id = payload.get("request_id")
@@ -2104,18 +2108,18 @@ class PwnagotchLink(plugins.Plugin):
             with self._update_job_lock:
                 existing = self._update_jobs.get(job_id)
                 if existing is not None:
-                    if existing.get("requested_tag") != tag:
+                    if existing.get("requested_tag") != tag or existing.get("channel") != channel:
                         return self._json_response({"ok": False, "error": "update_job_conflict"}), 409
                     return self._update_job_response(existing)
                 if not self._update_lock.acquire(blocking=False):
                     return self._json_response({"ok": False, "error": "update_in_progress"}), 409
                 if len(self._update_jobs) >= 8:
                     del self._update_jobs[next(iter(self._update_jobs))]
-                job = {"ok": True, "job_id": job_id, "state": "preparing", "requested_tag": tag}
+                job = {"ok": True, "job_id": job_id, "state": "preparing", "requested_tag": tag, "channel": channel}
                 self._update_jobs[job_id] = job
             def install():
                 try:
-                    result = self._install_update(tag)
+                    result = self._install_update(tag, channel)
                     with self._update_job_lock:
                         job.update(result, state="installed")
                     self._schedule_restart_in_mode(str(self._get_mode() or "AUTO").upper())
@@ -2136,7 +2140,7 @@ class PwnagotchLink(plugins.Plugin):
         if not self._update_lock.acquire(blocking=False):
             return self._json_response({"ok": False, "error": "update_in_progress"}), 409
         try:
-            result = self._install_update(tag)
+            result = self._install_update(tag, channel)
             self._schedule_restart_in_mode(str(self._get_mode() or "AUTO").upper())
             return self._json_response(result), 200
         except Exception:
@@ -2144,18 +2148,22 @@ class PwnagotchLink(plugins.Plugin):
             self._update_lock.release()
             return self._json_response({"ok": False, "error": "plugin_update_failed"}), 502
 
-    def _install_update(self, tag):
+    def _install_update(self, tag, channel):
+        suffix = "-test" if channel == "preprod" else ""
+        repository = "tiimjcb/pwnagotchlink-plugin" + suffix
+        host = "api-preprod" if channel == "preprod" else "api"
+        expected_url = "https://%s.pwnagotch.link" % host
         temporary = None
         try:
             logging.info("[pwnagotchlink] update requested repository=%s tag=%s",
-                         self.UPDATE_REPOSITORY, tag or "latest")
+                         repository, tag or "latest")
             if tag is None:
                 latest = json.loads(self._download_update_file(
-                    "https://api.github.com/repos/%s/releases/latest" % self.UPDATE_REPOSITORY, 256 * 1024))
+                    "https://api.github.com/repos/%s/releases/latest" % repository, 256 * 1024))
                 tag = latest.get("tag_name", "")
-                if not isinstance(tag, str) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+                if not isinstance(tag, str) or not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+", tag):
                     raise ValueError("Latest release has an unsupported tag")
-            base = "https://github.com/%s/releases/download/%s/" % (self.UPDATE_REPOSITORY, tag)
+            base = "https://github.com/%s/releases/download/%s/" % (repository, tag)
             logging.info("[pwnagotchlink] update downloading release tag=%s", tag)
             source = self._download_update_file(base + "pwnagotchlink.py", self.UPDATE_MAX_BYTES)
             checksum = self._download_update_file(base + "pwnagotchlink.py.sha256", 1024).decode("ascii").strip()
@@ -2166,10 +2174,16 @@ class PwnagotchLink(plugins.Plugin):
             tree = ast.parse(source)
             compile(tree, "pwnagotchlink.py", "exec")
             plugin = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PwnagotchLink")
-            version = next(ast.literal_eval(node.value) for node in plugin.body if isinstance(node, ast.Assign)
-                           and any(isinstance(target, ast.Name) and target.id == "__version__" for target in node.targets))
-            if version != tag[1:]:
-                raise ValueError("Release tag and plugin version differ")
+            def constant(name):
+                values = [ast.literal_eval(node.value) for node in plugin.body if isinstance(node, ast.Assign)
+                          and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)]
+                if len(values) != 1:
+                    raise ValueError("Missing or duplicate release constant")
+                return values[0]
+
+            if (constant("__version__") != tag.lstrip("v") or constant("RELEASE_CHANNEL") != channel
+                    or constant("BACKEND_BASE_URL") != expected_url or constant("UPDATE_REPOSITORY") != repository):
+                raise ValueError("Release version or environment mismatch")
             logging.info("[pwnagotchlink] update verified tag=%s bytes=%d sha256=%s", tag, len(source), digest)
             target = os.path.realpath(__file__)
             previous = os.stat(target)
