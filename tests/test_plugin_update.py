@@ -43,36 +43,53 @@ class PluginUpdateTests(ConfigurationTestCase):
                 restart.assert_called_once_with('MANU')
                 self.plugin._update_lock.release()
 
-    def test_numbered_test_update(self):
-        tag = '1.0.0-test.12'
-        self.SOURCE = self.SOURCE.replace(b'1.0.0', tag.encode()).replace(b'production', b'preprod').replace(
-            b'api.', b'api-preprod.').replace(b'-plugin"', b'-plugin-test"')
+    def test_numbered_test_update_uses_common_repository_and_prerelease_catalog(self):
+        tag = 'v1.0.0-test.12'
+        self.SOURCE = self.SOURCE.replace(b'1.0.0', b'1.0.0-test.12').replace(
+            b'production', b'preprod').replace(b'api.', b'api-preprod.')
+        assets = [{'name': 'pwnagotchlink.py'}, {'name': 'pwnagotchlink.py.sha256'}]
 
         def download(url, limit):
-            if url.endswith('/latest'):
-                return json.dumps({'tag_name': tag}).encode()
-            self.assertIn('plugin-test/releases/download/' + tag + '/', url)
+            self.assertNotIn('plugin-test', url)
+            if '/releases?' in url:
+                entries = [dict(tag_name=t, draft=draft, prerelease=beta, assets=assets)
+                           for t, draft, beta in [('v1.0.0-test.9', False, True),
+                           (tag, False, True), ('v9.0.0', False, False),
+                           ('v9.0.0-test.1', True, True), ('v8.0.0-test.1', False, False)]]
+                return json.dumps(entries).encode()
+            self.assertIn('pwnagotchlink-plugin/releases/download/' + tag + '/', url)
             return self.download(url, limit)
 
         with patch.object(self.plugin, '_download_update_file', side_effect=download), \
                 patch.object(self.plugin, '_schedule_restart_in_mode'):
             self.assertEqual(self.update({'channel': 'production', 'tag': tag}).status_code, 400)
             for payload in ({'channel': 'preprod'}, {'channel': 'preprod', 'tag': tag}):
-                self.assertEqual(self.update(payload).status_code, 200)
+                response = self.update(payload)
+                self.assertEqual(response.status_code, 200, response.json)
+                self.assertEqual(response.json['tag'], tag)
                 self.assertEqual(self.target.read_bytes(), self.SOURCE)
                 self.plugin._update_lock.release()
 
     def test_switch_channel_requires_matching_asset(self):
+        tag = 'v1.0.0-test.1'
         with patch.object(self.plugin, '_download_update_file', side_effect=self.download) as fetch, \
                 patch.object(self.plugin, '_schedule_restart_in_mode') as restart:
-            payload = {'tag': '1.0.0', 'channel': 'preprod'}
+            payload = {'tag': tag, 'channel': 'preprod'}
             self.assertEqual(self.update(payload).status_code, 502)
             restart.assert_not_called()
-            self.assertIn('pwnagotchlink-plugin-test/releases/download/1.0.0/', fetch.call_args.args[0])
-            self.SOURCE = self.SOURCE.replace(b'production', b'preprod').replace(
-                b'api.', b'api-preprod.').replace(b'-plugin"', b'-plugin-test"')
+            self.assertIn('pwnagotchlink-plugin/releases/download/' + tag + '/', fetch.call_args.args[0])
+            self.SOURCE = self.SOURCE.replace(b'1.0.0', b'1.0.0-test.1').replace(
+                b'production', b'preprod').replace(b'api.', b'api-preprod.')
             self.assertEqual(self.update(payload).status_code, 200)
             restart.assert_called_once()
+
+    def test_beta_without_a_published_candidate_does_not_install_or_restart(self):
+        for data in [b'[]', b'{}', b'[{"tag_name":"v1.0.0","draft":false,"prerelease":false,"assets":[]}]']:
+            with patch.object(self.plugin, '_download_update_file', return_value=data), \
+                    patch.object(self.plugin, '_schedule_restart_in_mode') as restart:
+                self.assertEqual(self.update({'channel': 'preprod'}).status_code, 502)
+                self.assertEqual(self.target.read_bytes(), b'# old plugin\n')
+                restart.assert_not_called()
 
     def test_invalid_assets_leave_file_untouched_and_allow_retry(self):
         for source in (b'invalid python !!!', b'class PwnagotchLink:\n __version__="2.0.0"\n'):

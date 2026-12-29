@@ -15,7 +15,7 @@ def validate(root, channel, tag=None):
     for node in plugin.body:
         if isinstance(node, ast.Assign):
             for target in node.targets:
-                if isinstance(target, ast.Name) and target.id in ("__version__", "BACKEND_BASE_URL"):
+                if isinstance(target, ast.Name) and target.id in ("__version__", "BACKEND_BASE_URL", "UPDATE_REPOSITORY"):
                     values[target.id] = ast.literal_eval(node.value)
     pattern = VERSION + (r"-test\.[1-9][0-9]*" if channel == "preprod" else "")
     version = values.get("__version__")
@@ -26,6 +26,8 @@ def validate(root, channel, tag=None):
     expected = "https://api-preprod.pwnagotch.link" if channel == "preprod" else "https://api.pwnagotch.link"
     if values.get("BACKEND_BASE_URL") != expected:
         raise ValueError(f"Backend must be {expected}")
+    if values.get("UPDATE_REPOSITORY") != "tiimjcb/pwnagotchlink-plugin":
+        raise ValueError("Updater must use the common plugin repository")
     config = tomllib.loads((root / "config.toml").read_text())["main"]["plugins"]["pwnagotchlink"]
     if config.get("backend_base_url", expected) != expected:
         raise ValueError("Configuration overrides the expected backend")
