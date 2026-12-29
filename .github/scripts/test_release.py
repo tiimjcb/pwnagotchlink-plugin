@@ -16,7 +16,7 @@ class ReleaseTests(unittest.TestCase):
 
     def write(self, version='1.2.3-test.1', url='https://api-preprod.pwnagotch.link', override=''):
         (self.root / 'pwnagotchlink.py').write_text(
-            f'class PwnagotchLink:\n    __version__ = {version!r}\n    BACKEND_BASE_URL = {url!r}\n')
+            f'class PwnagotchLink:\n    __version__ = {version!r}\n    BACKEND_BASE_URL = {url!r}\n    UPDATE_REPOSITORY = "tiimjcb/pwnagotchlink-plugin"\n')
         (self.root / 'config.toml').write_text('[main.plugins.pwnagotchlink]\nenabled = true\n' + override)
 
     def test_beta_and_stable(self):
@@ -46,6 +46,12 @@ class ReleaseTests(unittest.TestCase):
         self.write('1.2.3')
         with self.assertRaises(ValueError):
             validate(self.root, 'production')
+
+    def test_release_rejects_the_retired_test_update_repository(self):
+        plugin = self.root / 'pwnagotchlink.py'
+        plugin.write_text(plugin.read_text().replace('pwnagotchlink-plugin"', 'pwnagotchlink-plugin-test"'))
+        with self.assertRaisesRegex(ValueError, 'common plugin repository'):
+            validate(self.root, 'preprod')
 
     def test_remote_branch_tip_and_tag(self):
         def git(*args):
