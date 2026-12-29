@@ -1,0 +1,105 @@
+name: Validation
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  python:
+    name: Python
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.14.0'
+          enable-cache: false
+      - name: Install Python dependencies
+        run: |
+          uv venv --python 3.13 --managed-python "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" -r .github/requirements-ci.txt
+      - run: python -m compileall -q pwnagotchlink.py tests .github/scripts
+      - run: python -m unittest discover -s tests -v
+      - run: python -m unittest discover -s .github/scripts -p 'test_*.py' -v
+  quality:
+    name: Quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.14.0'
+          enable-cache: false
+      - name: Install Python dependencies
+        run: |
+          uv venv --python 3.13 --managed-python "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" -r .github/requirements-ci.txt
+      - run: ruff check --select E9,F63,F7,F82 pwnagotchlink.py tests .github/scripts
+      - run: python -c "import pathlib, tomllib; tomllib.loads(pathlib.Path('config.toml').read_text())"
+      - name: Install verified tools
+        run: |
+          bash .github/scripts/install-ci-tool.sh actionlint
+          bash .github/scripts/install-ci-tool.sh gitleaks
+      - run: '"$RUNNER_TEMP/pwnagotchlink-ci-bin/actionlint"'
+      - run: '"$RUNNER_TEMP/pwnagotchlink-ci-bin/gitleaks" dir --redact --no-banner .'
+  configuration:
+    name: Release configuration
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.14.0'
+          enable-cache: false
+      - name: Install Python dependencies
+        run: |
+          uv venv --python 3.13 --managed-python "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" -r .github/requirements-ci.txt
+      - name: Validate target configuration
+        env:
+          TARGET: ${{ github.base_ref || github.ref_name }}
+        run: |
+          if [ "$TARGET" = main ]; then
+            python .github/scripts/validate_release.py --channel production
+          elif [ "$TARGET" = develop ]; then
+            if ! python .github/scripts/validate_release.py --channel preprod; then
+              echo "::warning::develop is not ready for a beta release"
+              echo "Beta version/API configuration needs adjustment before tagging." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+      - name: Require develop as main PR source
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        env:
+          SOURCE_BRANCH: ${{ github.head_ref }}
+          SOURCE_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          test "$SOURCE_BRANCH" = develop
+          test "$SOURCE_REPO" = "$GITHUB_REPOSITORY"
+  ci:
+    name: CI
+    if: ${{ always() }}
+    needs: [python, quality, configuration]
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Require all checks
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 -c 'import json, os; assert all(job["result"] == "success" for job in json.loads(os.environ["RESULTS"]).values())'

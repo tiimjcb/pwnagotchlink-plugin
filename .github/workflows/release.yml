@@ -1,0 +1,65 @@
+name: Publish release
+on:
+  push:
+    tags: ['[0-9]*', 'v[0-9]*']
+permissions:
+  contents: read
+concurrency:
+  group: plugin-publication
+  cancel-in-progress: false
+jobs:
+  validate:
+    uses: ./.github/workflows/ci.yml
+  publish:
+    name: Validate tag and publish
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.14.0'
+          enable-cache: false
+      - name: Install Python dependencies
+        run: |
+          uv venv --python 3.13 --managed-python "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" -r .github/requirements-ci.txt
+      - name: Validate release source and metadata
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          channel=production
+          if [[ "$TAG" == *-test.* ]]; then channel=preprod; fi
+          python .github/scripts/validate_release.py --channel "$channel" --tag "$TAG"
+      - name: Prepare exact source assets
+        run: |
+          mkdir "$RUNNER_TEMP/release-assets"
+          cp pwnagotchlink.py "$RUNNER_TEMP/release-assets/"
+          cd "$RUNNER_TEMP/release-assets"
+          sha256sum pwnagotchlink.py > pwnagotchlink.py.sha256
+      - name: Recheck source and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          channel=production
+          flags=(--latest)
+          if [[ "$TAG" == *-test.* ]]; then
+            channel=preprod
+            flags=(--prerelease --latest=false)
+          fi
+          python .github/scripts/validate_release.py --channel "$channel" --tag "$TAG"
+          gh release create "$TAG" \
+            "$RUNNER_TEMP/release-assets/pwnagotchlink.py" \
+            "$RUNNER_TEMP/release-assets/pwnagotchlink.py.sha256" \
+            --title "${TAG#v}" --verify-tag --generate-notes --draft "${flags[@]}"
+          python .github/scripts/validate_release.py --channel "$channel" --tag "$TAG"
+          gh release edit "$TAG" --draft=false "${flags[@]}"
