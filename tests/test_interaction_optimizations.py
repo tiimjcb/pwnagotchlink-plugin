@@ -9,11 +9,8 @@ class InteractionOptimizationsTests(ConfigurationTestCase):
     def test_journal_negotiation_requires_a_current_reconciled_index(self):
         directory = Path(self.directory.name) / 'captures'
         directory.mkdir()
-        potfile = Path(self.directory.name) / 'test.potfile'
-        potfile.write_text('')
         self.plugin.SYNC_DB_PATH = str(Path(self.directory.name) / 'sync.sqlite3')
-        with patch.object(self.plugin, '_get_handshakes_dir', return_value=str(directory)), \
-                patch.object(self.plugin, '_get_potfile_path', return_value=str(potfile)):
+        with patch.object(self.plugin, '_get_handshakes_dir', return_value=str(directory)):
             self.assertFalse(self.plugin._stream_info()['handshake_journal']['is_current'])
             self.plugin._synchronize_handshake_index(wait=True)
             journal = self.plugin._stream_info()['handshake_journal']

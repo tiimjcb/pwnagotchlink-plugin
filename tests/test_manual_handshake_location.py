@@ -16,7 +16,6 @@ class ManualHandshakeLocationTests(ConfigurationTestCase):
         self.capture.write_bytes(capture())
         os.utime(self.capture, (1700000000, 1700000000))
         self.plugin._get_handshakes_dir = lambda: str(self.path.parent)
-        self.plugin._get_potfile_path = lambda: str(self.path.parent / 'missing.potfile')
 
     def save(self, latitude=45.0, longitude=5.0):
         return self.signed('handshake/set-location', 'POST', json.dumps({

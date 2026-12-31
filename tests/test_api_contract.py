@@ -16,8 +16,8 @@ GPS = {'detected': (bool, NULL), 'fix_quality': (str, NULL), 'source': str,
        'state': str, 'updated_at': (int, float, NULL)}
 HANDSHAKE = {
     'id': str, 'filename': str, 'ssid': str, 'bssid': str, 'remote_slug': str,
-    'captured_at': NUMBER, 'file_size': int, 'key_known': bool,
-    'channel': (int, NULL), 'client_mac': (str, NULL), 'session': (int, NULL),
+    'captured_at': NUMBER, 'file_size': int,
+    'channel': (int, NULL), 'client_mac': (str, NULL),
     'gps': NULL,
     'capture': {'format': str, 'packet_count': int, 'analysis_truncated': bool,
                 'first_packet_at': NUMBER, 'last_packet_at': NUMBER,
@@ -29,7 +29,6 @@ class APIContractTests(ConfigurationTestCase):
     def setUp(self):
         super().setUp()
         self.plugin._get_handshakes_dir = lambda: str(self.path.parent)
-        self.plugin._get_potfile_path = lambda: str(self.path.parent / 'missing.potfile')
         self.filename = 'Fixture_aabbccddeeff.pcapng'
         (self.path.parent / self.filename).write_bytes(capture())
 
@@ -115,6 +114,7 @@ class APIContractTests(ConfigurationTestCase):
         self.assertEqual(len(listing['handshakes']), 1)
         detail = self.response('handshake/' + self.filename, {'handshake': HANDSHAKE})
         self.assertEqual(detail['handshake'], listing['handshakes'][0])
+        self.assertNotIn('key_known', detail['handshake'])
         delta = self.response('handshakes/changes?cursor=0&limit=1', {
             'changes': [{'revision': int, 'operation': str, 'filename': str, 'handshake': HANDSHAKE}],
             'next_cursor': int, 'has_more': bool, 'reset_required': bool, 'sync_generation': str})

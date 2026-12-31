@@ -132,7 +132,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
 
     AWAKE_FACE = "(◕‿‿◕)"
 
-    META_SUFFIX = ".meta.pwnagotchlink.json"
+    CAPTURE_METADATA_VERSION = "3"
     GPS_SUFFIX = ".gps.json"
     LINK_GPS_SUFFIX = ".gps.pwnagotchlink.json"
     PHONE_GPS_MAX_AGE = 90.0
@@ -194,7 +194,6 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         self._handshake_snapshot_job = None
         self._handshake_reconcile_lock = threading.Lock()
         self._sync_store_init_lock = threading.RLock()
-        self._potfile_cache_lock = threading.RLock()
         self._handshake_shutdown = threading.Event()
         self._backend_handshake_running = False
         self._backend_handshake_pending = None
@@ -245,8 +244,6 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         self._auth_token = None
         self._recent_nonces = {}
         self._clock_challenges = {}
-        self._potfile_cache_fingerprint = None
-        self._potfile_cache_bssids = None
         self._sync_store_initialized_path = None
         self._handshake_count_fingerprint = None
         self._handshake_count_cache = None
@@ -351,20 +348,27 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         self._set_activity(self.ACTIVITY_DEAUTHING)
 
     def on_handshake(self, agent, filename, access_point, client_station):
-        """Persist handshake metadata and notify SSE subscribers about the new capture."""
+        """Notify subscribers without modifying the capture or writing a metadata sidecar."""
         latest_handshake = self._format_access_point_name(access_point)
         filename_only = os.path.basename(str(filename or ""))
         capture_path = os.path.join(self._get_handshakes_dir(), filename_only)
         fingerprint = self._path_fingerprint(capture_path) or {}
         identity = (fingerprint.get("device"), fingerprint.get("inode")) if fingerprint else None
         capture_token = uuid.uuid4().hex
+        # These optional fields are not guaranteed by the capture container.
+        hints = {
+            "ssid": self._extract_ap_ssid(access_point),
+            "bssid": self._normalize_first_mac(self._extract_ap_bssid(access_point)),
+            "client_mac": self._normalize_first_mac(self._extract_station_mac(client_station)),
+            "channel": self._safe_int(self._extract_ap_channel(access_point)),
+        }
 
         with self._lock:
             previous = self._session_capture_names.get(filename_only)
             if previous is not None and previous[2] == fingerprint:
                 logging.info("[pwnagotchlink] on_handshake ignored filename=%s reason=unchanged_capture", filename_only)
                 return
-            self._session_capture_names[filename_only] = (identity, capture_token, fingerprint)
+            self._session_capture_names[filename_only] = (identity, capture_token, fingerprint, hints)
             self._session_handshakes += 1
             session_count = self._session_handshakes
             self._latest_handshake = latest_handshake
@@ -378,11 +382,6 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         with self._handshake_gps_lock:
             if not self._capture_delivery_is_current(filename_only, capture_token):
                 return
-            try:
-                self._write_handshake_meta(filename, access_point, client_station)
-            except Exception:
-                logging.exception("[pwnagotchlink] failed writing handshake meta for %s", filename)
-
             try:
                 self._attach_cached_handshake_gps(filename)
             except Exception:
@@ -427,7 +426,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                     release = True
                 else:
                     # A file absent at callback time acquires its first usable version here.
-                    self._session_capture_names[filename] = (identity, token, current[2] or fingerprint)
+                    self._session_capture_names[filename] = (identity, token, current[2] or fingerprint, current[3])
             if release:
                 self._session_capture_names.pop(filename, None)
                 return False
@@ -472,8 +471,8 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                     and "\\" not in filename and "\x00" not in filename
                     and filename.endswith(self.CAPTURE_EXTENSIONS)):
                 capture_path = os.path.join(self._get_handshakes_dir(), filename)
-                # Live capture delivery must not wait for the sync database or potfile scan.
-                handshake = self._build_handshake_entry(capture_path, set(self._potfile_cache_bssids or ()))
+                # Live capture delivery must not wait for the sync database.
+                handshake = self._build_handshake_entry(capture_path)
         except FileNotFoundError:
             pass  # The capture can still be appearing or have been removed by another plugin.
         except Exception:
@@ -532,7 +531,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             # An iPhone can add GPS as soon as it receives the SSE. Re-read under
             # the writer lock so this older snapshot never replaces that update.
             with self._handshake_sync_lock:
-                current = self._build_handshake_entry(capture_path, set(self._potfile_cache_bssids or ()), analyze_capture=False)
+                current = self._build_handshake_entry(capture_path, analyze_capture=False)
                 self._record_handshake_upsert(current)
         except FileNotFoundError:
             pass
@@ -2650,11 +2649,9 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 age = self._now_ts() - reconciled if reconciled is not None else None
                 current = (age is not None and 0 <= age < self.HANDSHAKE_RECONCILE_INTERVAL
                            and not self._handshake_reconcile_lock.locked()
-                           and self._sync_state_value(connection, "capture_metadata_version") == "2"
+                           and self._sync_state_value(connection, "capture_metadata_version") == self.CAPTURE_METADATA_VERSION
                            and self._sync_state_value(connection, "handshake_dir_fingerprint") ==
-                               json.dumps(self._path_fingerprint(self._get_handshakes_dir()), sort_keys=True)
-                           and self._potfile_cache_fingerprint ==
-                               json.dumps(self._path_fingerprint(self._get_potfile_path()), sort_keys=True))
+                               json.dumps(self._path_fingerprint(self._get_handshakes_dir()), sort_keys=True))
                 journal = {"generation": self._sync_state_value(connection, "sync_generation"),
                            "cursor": int(connection.execute("SELECT COALESCE(MAX(revision), 0) FROM handshake_changes").fetchone()[0]),
                            "is_current": current}
@@ -3135,10 +3132,6 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
 
         return self.DEFAULT_HANDSHAKES_DIRS[0]
 
-    def _get_potfile_path(self):
-        """Return the wpa-sec potfile path located next to handshake captures."""
-        return os.path.join(self._get_handshakes_dir(), "wpa-sec.cracked.potfile")
-
     def _handle_download_log(self, request):
         """Copy the recent tail of the current log to a temp snapshot, send it, then delete it."""
         if self._request_method(request) != "GET":
@@ -3469,9 +3462,31 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         return self._config_json_response({"ok": True, "enabled": True, "accepted": True,
                                            "duplicate": duplicate, "timestamp": gps["timestamp"]}), 200
 
+    def _capture_timestamp(self, capture, fallback):
+        # Appending to the same file is a new capture. A truncated prefix has no reliable end.
+        return self._safe_float((capture or {}).get("last_packet_at")) or fallback
+
+    def _indexed_capture_fields(self, path, row=None):
+        """Use only the index of the exact file revision, never stale data after replacement."""
+        try:
+            if row is None:
+                if not os.path.isfile(self.SYNC_DB_PATH):
+                    return {}
+                with closing(self._open_handshake_sync_store()) as connection:
+                    row = connection.execute(
+                        "SELECT capture_fingerprint, payload_json FROM handshake_index WHERE filename = ?",
+                        (os.path.basename(path),)).fetchone()
+            if row and json.loads(row["capture_fingerprint"]) == self._path_fingerprint(path):
+                return json.loads(row["payload_json"])
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            logging.debug("[pwnagotchlink] optional index unavailable", exc_info=True)
+        return {}
+
     def _handshake_capture_time(self, capture_path):
-        meta = self._read_json_file(self._meta_path_for_pcap(capture_path)) or {}
-        return self._safe_float(meta.get("captured_at")) or os.stat(capture_path).st_mtime
+        capture = self._capture_metadata(capture_path, cached_only=True)
+        if not capture:
+            capture = self._indexed_capture_fields(capture_path).get("capture")
+        return self._capture_timestamp(capture, os.stat(capture_path).st_mtime)
 
     def _gps_rank(self, gps, captured_at):
         if gps is None:
@@ -3529,7 +3544,8 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         if not filename:
             return
         capture_path = filename if os.path.isabs(filename) else os.path.join(self._get_handshakes_dir(), filename)
-        captured_at = self._handshake_capture_time(capture_path)
+        # Do not parse a potentially unfinished file in the callback.
+        captured_at = os.stat(capture_path).st_mtime
         receiver = self._get_gps_snapshot()
         gps = None
         if receiver.get("state") == "fix":
@@ -3640,7 +3656,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         paths = [
             pcap_path,
             *(base_without_ext + extension for extension in self.CAPTURE_EXTENSIONS),
-            self._meta_path_for_pcap(pcap_path),
+            base_without_ext + ".meta.pwnagotchlink.json",  # Legacy cleanup on explicit bundle deletion only.
             self._gps_path_for_pcap(pcap_path),
             self._link_gps_path(pcap_path),
             base_without_ext + ".pwnagotchlink.data",
@@ -3691,6 +3707,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
                 )
+                connection.execute("DELETE FROM sync_state WHERE key = 'potfile_bssids'")
                 connection.execute("INSERT OR IGNORE INTO sync_state(key, value) VALUES('sync_generation', ?)",
                                    (uuid.uuid4().hex,))
             os.chmod(self.SYNC_DB_PATH, 0o600)
@@ -3735,9 +3752,11 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             return None
 
     def _handshake_sidecar_fingerprint(self, capture_path):
-        return json.dumps([self._path_fingerprint(path) for path in (
-            self._meta_path_for_pcap(capture_path), self._gps_path_for_pcap(capture_path),
-            self._link_gps_path(capture_path))], sort_keys=True)
+        native = self._path_fingerprint(self._gps_path_for_pcap(capture_path))
+        link = self._path_fingerprint(self._link_gps_path(capture_path))
+        if native is None and link is None:
+            return "[null, null]"
+        return json.dumps([native, link], sort_keys=True)
 
     def _record_handshake_upsert(self, handshake, connection=None, capture_fingerprint=None, sidecar_fingerprint=None):
         with self._handshake_sync_lock:
@@ -3772,10 +3791,13 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                     fingerprint = actual_fingerprint
                     fingerprint_json = json.dumps(fingerprint, sort_keys=True)
             payload_json = json.dumps(handshake, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            if existing is not None and existing["payload_json"] == payload_json:
+            # Removing retired fields alone must not flood the journal or invalidate mobile cursors.
+            if existing is not None and (existing["payload_json"] == payload_json or
+                                         self._public_handshake_payload(existing["payload_json"]) == handshake):
                 connection.execute("UPDATE handshake_index SET sidecar_fingerprint = ?, capture_fingerprint = ?, "
-                                   "pcap_mtime_ns = ?, pcap_size = ? WHERE filename = ?",
-                                   (sidecars, fingerprint_json, fingerprint.get("mtime_ns"), fingerprint.get("size"), filename))
+                                   "pcap_mtime_ns = ?, pcap_size = ?, payload_json = ? WHERE filename = ?",
+                                   (sidecars, fingerprint_json, fingerprint.get("mtime_ns"), fingerprint.get("size"),
+                                    payload_json, filename))
                 if owns_connection:
                     connection.commit()
                 return None
@@ -3883,6 +3905,18 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 self._handshake_reconcile_running = False
             raise
 
+    @staticmethod
+    def _index_fingerprints(connection):
+        after = ""
+        while True:
+            page = connection.execute(
+                "SELECT filename, capture_fingerprint, sidecar_fingerprint FROM handshake_index "
+                "WHERE filename > ? ORDER BY filename LIMIT 512", (after,)).fetchall()
+            if not page:
+                return
+            yield from page
+            after = page[-1]["filename"]
+
     def _synchronize_handshake_index(self, force=False, wait=False):
         """Analyze outside SQLite/live locks; serialize only the short commit phase."""
         if not self._handshake_reconcile_lock.acquire(blocking=wait):
@@ -3904,58 +3938,58 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 connection.execute("BEGIN")
                 previous_fingerprint = self._sync_state_value(connection, "handshake_dir_fingerprint")
                 last_reconcile_at = self._safe_int(self._sync_state_value(connection, "handshake_last_reconcile_at")) or 0
-                metadata_needs_upgrade = self._sync_state_value(connection, "capture_metadata_version") != "2"
-                previous_pot = set(json.loads(self._sync_state_value(connection, "potfile_bssids") or "[]"))
-            pot_index = self._load_potfile_index()
+                metadata_needs_upgrade = self._sync_state_value(connection, "capture_metadata_version") != self.CAPTURE_METADATA_VERSION
             fingerprint_json = json.dumps(self._path_fingerprint(handshake_dir), sort_keys=True)
             scan = (force or fingerprint_json != previous_fingerprint or metadata_needs_upgrade
                     or self._now_ts() - last_reconcile_at >= self.HANDSHAKE_RECONCILE_INTERVAL)
-            if not scan and pot_index == previous_pot:
+            if not scan:
                 return
-            previous = {}
-            if scan:
-                with closing(self._open_handshake_sync_store()) as connection:
-                    previous = {row["filename"]: dict(row) for row in connection.execute("SELECT * FROM handshake_index")}
-            disk_filenames = set()
             prepared = []
             dirty = False
-            if scan:
+            missing = []
+            # Both streams use binary filename order. Keep only a page of fingerprints,
+            # and never leave a SQLite read transaction open during file analysis.
+            with closing(self._open_handshake_sync_store()) as reader:
+                rows = self._index_fingerprints(reader)
+                old = next(rows, None)
                 for scanned, capture_path in enumerate(self._capture_paths(handshake_dir), 1):
-                    if scanned % 25 == 0:
+                    if scanned % 1000 == 0:
                         logging.debug("[pwnagotchlink] reconciliation progress scanned=%d analyzed=%d elapsed=%.2fs",
                                      scanned, analyzed, time.monotonic() - started)
                     filename = os.path.basename(capture_path)
-                    disk_filenames.add(filename)
                     fingerprint = self._path_fingerprint(capture_path) or {}
                     sidecars = self._handshake_sidecar_fingerprint(capture_path)
-                    old = previous.get(filename)
-                    if (not force and not metadata_needs_upgrade and old is not None
-                            and old["capture_fingerprint"] == json.dumps(fingerprint, sort_keys=True)
-                            and old["sidecar_fingerprint"] == sidecars):
+                    while old is not None and old["filename"] < filename:
+                        missing.append(old["filename"])
+                        old = next(rows, None)
+                    prior = None
+                    if old is not None and old["filename"] == filename:
+                        prior = old
+                        old = next(rows, None)
+                    same_file = prior is not None and prior["capture_fingerprint"] == json.dumps(fingerprint, sort_keys=True)
+                    if not force and not metadata_needs_upgrade and same_file and prior["sidecar_fingerprint"] == sidecars:
                         continue
                     try:
                         analyzed += 1
-                        item = self._build_handshake_entry(capture_path, pot_index)
+                        indexed = {}
+                        if same_file:
+                            row = reader.execute(
+                                "SELECT capture_fingerprint, payload_json FROM handshake_index WHERE filename = ?",
+                                (filename,)).fetchone()
+                            if row:
+                                indexed = self._indexed_capture_fields(capture_path, row)
+                        item = self._build_handshake_entry(capture_path, indexed=indexed)
                         if item is not None:
-                            prepared.append((item, fingerprint, sidecars))
+                            prepared.append((item, fingerprint, sidecars, prior is not None))
                     except FileNotFoundError:
                         dirty = True  # Capture removed while scanning; recheck the directory next time.
+                if old is not None:
+                    missing.append(old["filename"])
+                    missing.extend(row["filename"] for row in rows)
 
             with self._handshake_sync_lock, closing(self._open_handshake_sync_store()) as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
-                # Read current rows: a GPS POST may have committed while analysis was running.
-                pot_rows = connection.execute("SELECT * FROM handshake_index").fetchall() if pot_index != previous_pot else []
-                for row in pot_rows:
-                    item = json.loads(row["payload_json"])
-                    known = self._normalize_mac(item.get("bssid")) in pot_index
-                    if bool(item.get("key_known")) != known:
-                        item["key_known"] = known
-                        revision = self._record_handshake_upsert(item, connection=connection,
-                            capture_fingerprint=json.loads(row["capture_fingerprint"]) if row["capture_fingerprint"] else {},
-                            sidecar_fingerprint=row["sidecar_fingerprint"])
-                        upserts += bool(revision)
-                self._set_sync_state_value(connection, "potfile_bssids", json.dumps(sorted(pot_index)))
-                for item, fingerprint, sidecars in prepared:
+                for item, fingerprint, sidecars, existed in prepared:
                     capture_path = os.path.join(handshake_dir, item["filename"])
                     if (fingerprint != (self._path_fingerprint(capture_path) or {})
                             or sidecars != self._handshake_sidecar_fingerprint(capture_path)):
@@ -3964,19 +3998,19 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                     revision = self._record_handshake_upsert(item, connection=connection,
                         capture_fingerprint=fingerprint, sidecar_fingerprint=sidecars)
                     upserts += bool(revision)
-                    if revision and item["filename"] in previous:
+                    if revision and existed:
                         updated_captures.append(item["filename"])
-                if scan:
-                    for row in connection.execute("SELECT filename FROM handshake_index").fetchall():
-                        filename = row["filename"]
-                        path = os.path.join(handshake_dir, filename)
-                        replaced = (filename not in disk_filenames and filename in previous
-                                    and self._capture_stem(filename) + ".pcapng" in disk_filenames)
-                        if replaced or not os.path.isfile(path):
-                            deletions += bool(self._record_handshake_delete(filename, connection=connection))
-                    self._set_sync_state_value(connection, "handshake_dir_fingerprint", "dirty" if dirty else fingerprint_json)
-                    self._set_sync_state_value(connection, "handshake_last_reconcile_at", self._now_ts())
-                    self._set_sync_state_value(connection, "capture_metadata_version", "2")
+                for filename in missing:
+                    path = os.path.join(handshake_dir, filename)
+                    replacement = self._capture_stem(path) + ".pcapng"
+                    replaced = (filename.endswith(".pcap") and os.path.isfile(replacement)
+                                and not os.path.islink(replacement))
+                    if replaced or not os.path.isfile(path):
+                        deletions += bool(self._record_handshake_delete(filename, connection=connection))
+                dirty |= fingerprint_json != json.dumps(self._path_fingerprint(handshake_dir), sort_keys=True)
+                self._set_sync_state_value(connection, "handshake_dir_fingerprint", "dirty" if dirty else fingerprint_json)
+                self._set_sync_state_value(connection, "handshake_last_reconcile_at", self._now_ts())
+                self._set_sync_state_value(connection, "capture_metadata_version", self.CAPTURE_METADATA_VERSION)
                 self._prune_handshake_changes(connection)
             if upserts or deletions:
                 logging.info("[pwnagotchlink] handshake index updated: upserts=%d deleted=%d scanned=%d elapsed=%.2fs",
@@ -3987,6 +4021,14 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             self._handshake_reconcile_lock.release()
             logging.debug("[pwnagotchlink] reconciliation released scanned=%d analyzed=%d elapsed=%.2fs",
                          scanned, analyzed, time.monotonic() - started)
+
+    @staticmethod
+    def _public_handshake_payload(raw):
+        """Old journal revisions stay replayable without exposing the retired field."""
+        item = json.loads(raw)
+        item.pop("session", None)
+        item.pop("key_known", None)
+        return item
 
     def _handshake_snapshot(self, force=False, wait=False):
         """Read entries and their cursor from one SQLite snapshot; never fake an empty success."""
@@ -3999,7 +4041,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             rows = connection.execute("SELECT payload_json FROM handshake_index").fetchall()
             cursor = int(connection.execute("SELECT COALESCE(MAX(revision), 0) FROM handshake_changes").fetchone()[0])
             generation = self._sync_state_value(connection, "sync_generation")
-        handshakes = [json.loads(row["payload_json"]) for row in rows]
+        handshakes = [self._public_handshake_payload(row["payload_json"]) for row in rows]
         handshakes.sort(key=lambda item: (item.get("captured_at") or 0, item.get("filename") or ""), reverse=True)
         return handshakes, cursor, generation
 
@@ -4113,8 +4155,8 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             with closing(self._open_handshake_sync_store()) as connection, connection:
                 connection.execute("BEGIN")
                 bounds = connection.execute(
-                    "SELECT COALESCE(MIN(revision), 0) AS min_revision, "
-                    "COALESCE(MAX(revision), 0) AS max_revision FROM handshake_changes"
+                    "SELECT COALESCE((SELECT MIN(revision) FROM handshake_changes), 0) AS min_revision, "
+                    "COALESCE((SELECT MAX(revision) FROM handshake_changes), 0) AS max_revision"
                 ).fetchone()
                 min_revision = int(bounds["min_revision"])
                 max_revision = int(bounds["max_revision"])
@@ -4139,7 +4181,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                     "filename": row["filename"],
                 }
                 if row["payload_json"]:
-                    change["handshake"] = json.loads(row["payload_json"])
+                    change["handshake"] = self._public_handshake_payload(row["payload_json"])
                 changes.append(change)
             next_cursor = int(rows[-1]["revision"]) if rows else cursor
             return self._json_response({
@@ -4163,7 +4205,8 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         try:
             handshake = self._build_handshake_entry(
                 pcap_path,
-                set(self._potfile_cache_bssids or ()), analyze_capture=analyze_capture,
+                analyze_capture=analyze_capture,
+                indexed=self._indexed_capture_fields(pcap_path),
             )
         except Exception:
             logging.exception(
@@ -4185,60 +4228,26 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
 
         return handshake, None
 
-    def _build_handshake_entry(self, pcap_path, pot_index, analyze_capture=True):
+    def _build_handshake_entry(self, pcap_path, analyze_capture=True, indexed=None):
         """Serialize one pcap capture into the API handshake representation."""
         stat_result = os.stat(pcap_path)
         filename = os.path.basename(pcap_path)
         remote_slug, _ = os.path.splitext(filename)
 
-        sidecar_meta = self._read_json_file(self._meta_path_for_pcap(pcap_path)) or {}
         filename_info = self._parse_handshake_filename(filename)
-
-        ssid = self._coalesce(
-            sidecar_meta.get("ssid"),
-            sidecar_meta.get("hostname"),
-            sidecar_meta.get("ap_name"),
-            sidecar_meta.get("access_point"),
-            filename_info.get("ssid"),
-        )
-        if not isinstance(ssid, str):
-            ssid = filename_info.get("ssid")
-
-        bssid = self._normalize_first_mac(
-            sidecar_meta.get("bssid"),
-            sidecar_meta.get("ap_mac"),
-            sidecar_meta.get("mac"),
-            sidecar_meta.get("addr"),
-            sidecar_meta.get("ap"),
-            filename_info.get("bssid"),
-        )
-
-        client_mac = self._normalize_first_mac(
-            sidecar_meta.get("client_mac"),
-            sidecar_meta.get("station"),
-            sidecar_meta.get("sta_mac"),
-        )
-
-        channel = self._safe_int(self._coalesce(
-            sidecar_meta.get("channel"),
-            sidecar_meta.get("ch"),
-        ))
         capture = self._capture_metadata(pcap_path, cached_only=not analyze_capture)
-        if channel is None and capture:
-            channel = self._capture_channel(capture.get("frequency_mhz"))
-
-        captured_at = self._safe_float(sidecar_meta.get("captured_at"))
-        if captured_at is None:
-            captured_at = stat_result.st_mtime
-
-        session = self._safe_int(sidecar_meta.get("session"))
+        if not capture and indexed:
+            capture = indexed.get("capture")
+        with self._lock:
+            delivery = self._session_capture_names.get(filename)
+        hints = delivery[3] if delivery and (not delivery[2] or delivery[2] == self._path_fingerprint(pcap_path)) else {}
+        fallback = hints or indexed or {}
+        ssid = fallback.get("ssid") or filename_info.get("ssid")
+        bssid = fallback.get("bssid") or filename_info.get("bssid")
+        client_mac = fallback.get("client_mac")
+        channel = self._capture_channel((capture or {}).get("frequency_mhz")) or fallback.get("channel")
+        captured_at = self._capture_timestamp(capture, stat_result.st_mtime)
         gps = self._read_handshake_gps(pcap_path, captured_at)
-        key_info = self._lookup_key_known(
-            pot_index=pot_index,
-            ssid=ssid,
-            bssid=bssid,
-        )
-
         stable_id = self._build_handshake_id(
             remote_slug=remote_slug,
             stat_result=stat_result,
@@ -4254,9 +4263,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             "captured_at": captured_at,
             "channel": channel,
             "gps": gps,
-            "key_known": key_info.get("key_known", False),
             "file_size": int(stat_result.st_size),
-            "session": session,
         }
         if capture:
             handshake["capture"] = capture
@@ -4467,51 +4474,6 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             return (frequency - 5950) // 5
         return None
 
-    def _write_handshake_meta(self, filename, access_point, client_station):
-        """Persist capture metadata used later to enrich handshake listings."""
-        pcap_path = filename
-        if not pcap_path:
-            return
-
-        if not os.path.isabs(pcap_path):
-            pcap_path = os.path.join(self._get_handshakes_dir(), pcap_path)
-
-        meta_path = self._meta_path_for_pcap(pcap_path)
-        filename_only = os.path.basename(pcap_path)
-        filename_info = self._parse_handshake_filename(filename_only)
-
-        ssid = self._coalesce(
-            self._extract_ap_ssid(access_point),
-            filename_info.get("ssid"),
-        )
-        bssid = self._normalize_first_mac(
-            self._extract_ap_bssid(access_point),
-            filename_info.get("bssid"),
-        )
-        client_mac = self._normalize_first_mac(self._extract_station_mac(client_station))
-        channel = self._safe_int(self._extract_ap_channel(access_point))
-
-        previous = self._read_json_file(meta_path) or {}
-        payload = {
-            "version": 1,
-            "session": self._session_id,
-            "captured_at": time.time(),
-            "filename": filename_only,
-            "ssid": ssid,
-            "bssid": bssid,
-            "client_mac": client_mac,
-            "channel": channel,
-        }
-
-        payload = {key: value if value is not None else previous.get(key) for key, value in payload.items()}
-        try:
-            with open(meta_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2, sort_keys=True)
-            logging.info("[pwnagotchlink] handshake metadata written: filename=%s session=%s captured_at=%.3f",
-                         filename_only, payload["session"], payload["captured_at"])
-        except Exception:
-            logging.exception("[pwnagotchlink] failed writing meta file %s", meta_path)
-
     def _capture_stem(self, path):
         """Strip either supported capture suffix without changing the stable slug."""
         return os.path.splitext(path)[0] if path.endswith(self.CAPTURE_EXTENSIONS) else path
@@ -4532,10 +4494,6 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         with open(path, "rb") as capture:
             magic = capture.read(4)
         return "application/x-pcapng" if magic == b"\x0a\x0d\x0d\x0a" else "application/vnd.tcpdump.pcap"
-
-    def _meta_path_for_pcap(self, pcap_path):
-        """Return the metadata sidecar path associated with a pcap file."""
-        return self._capture_stem(pcap_path) + self.META_SUFFIX
 
     def _gps_path_for_pcap(self, pcap_path):
         """Return the GPS sidecar path associated with a pcap file."""
@@ -4667,77 +4625,6 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             **{key: gps[key] for key in ("source", "received_at", "vertical_accuracy") if key in gps},
         }
         return {key: value for key, value in payload.items() if value is not None}
-
-    def _load_potfile_index(self):
-        """Cache only BSSIDs in memory; never hold a SQLite writer while reading the potfile."""
-        with self._potfile_cache_lock:
-            potfile_path = self._get_potfile_path()
-            fingerprint = self._path_fingerprint(potfile_path)
-            fingerprint_json = json.dumps(fingerprint, sort_keys=True)
-            if fingerprint_json == self._potfile_cache_fingerprint and self._potfile_cache_bssids is not None:
-                return set(self._potfile_cache_bssids)
-            try:
-                bssids = set()
-                if fingerprint is not None:
-                    logging.info("[pwnagotchlink] potfile changed; rescanning %s", potfile_path)
-                    with open(potfile_path, "r", encoding="utf-8", errors="replace") as source:
-                        for line in source:
-                            parsed = self._parse_potfile_line(line)
-                            if parsed is not None and parsed.get("bssid"):
-                                bssids.add(parsed["bssid"])
-                # A concurrent append must trigger another read, rather than freeze a partial cache.
-                self._potfile_cache_fingerprint = fingerprint_json if fingerprint == self._path_fingerprint(potfile_path) else None
-                self._potfile_cache_bssids = bssids
-                return set(bssids)
-            except OSError:
-                logging.exception("[pwnagotchlink] failed reading potfile")
-                return set(self._potfile_cache_bssids or ())
-
-    def _parse_potfile_line(self, line):
-        """Parse one potfile line into a lookup record when possible."""
-        raw = (line or "").strip()
-        if not raw or ":" not in raw:
-            return None
-
-        parts = raw.split(":")
-        if len(parts) >= 4:
-            bssid = self._normalize_mac(parts[0])
-            client_mac = self._normalize_mac(parts[1])
-            ssid = ":".join(parts[2:-1]).strip() or None
-            has_key = bool(parts[-1].strip())
-
-            if has_key:
-                return {
-                    "bssid": bssid,
-                    "client_mac": client_mac,
-                    "ssid": ssid,
-                }
-
-        return None
-
-    def _lookup_key_known(self, pot_index, ssid=None, bssid=None):
-        """Resolve whether a cracked network key exists for a handshake using its BSSID."""
-        if not pot_index:
-            return {
-                "key_known": False,
-            }
-
-        norm_bssid = self._normalize_mac(bssid)
-
-        if not norm_bssid:
-            return {
-                "key_known": False,
-            }
-
-        if isinstance(pot_index, set):
-            return {"key_known": norm_bssid in pot_index}
-
-        for entry in pot_index:
-            entry_bssid = self._normalize_mac(entry.get("bssid"))
-            if norm_bssid and entry_bssid and norm_bssid == entry_bssid:
-                return {"key_known": True}
-
-        return {"key_known": False}
 
     def _extract_ap_ssid(self, access_point):
         """Extract a readable SSID or host name from an access point object."""

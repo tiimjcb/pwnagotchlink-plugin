@@ -20,7 +20,7 @@ class PhoneGPSTests(ConfigurationTestCase):
         self.addCleanup(self.patch_time.stop)
         self.addCleanup(self.patch_monotonic.stop)
         self.capture = self.path.parent / 'Network_aabbccddeeff.pcapng'
-        self.capture.write_bytes(capture())
+        self.capture.write_bytes(capture(timestamps=(self.now * 1000000,)))
         os.utime(self.capture, (self.now, self.now))
         directory = patch.object(self.plugin, '_get_handshakes_dir', return_value=str(self.path.parent))
         directory.start()
@@ -34,7 +34,7 @@ class PhoneGPSTests(ConfigurationTestCase):
 
     def attach(self):
         self.plugin._attach_cached_handshake_gps(str(self.capture))
-        return self.plugin._build_handshake_entry(str(self.capture), set())['gps']
+        return self.plugin._build_handshake_entry(str(self.capture))['gps']
 
     def test_route_requires_post_hmac_csrf_and_returns_an_ack_without_stream(self):
         self.assertEqual(self.signed('gps/phone').status_code, 405)
@@ -122,7 +122,7 @@ class PhoneGPSTests(ConfigurationTestCase):
         self.assertEqual(self.attach(), gps)
         self.capture.unlink()
         self.capture = self.path.parent / 'Other.pcap'
-        self.capture.write_bytes(capture())
+        self.capture.write_bytes(capture(timestamps=(self.now * 1000000,)))
         self.assertIsNone(self.attach())
 
     def test_enrichment_never_replaces_receiver_or_a_better_time_match(self):
@@ -142,7 +142,7 @@ class PhoneGPSTests(ConfigurationTestCase):
         payload['timestamp'] -= 20
         self.post(payload)
         self.attach()
-        self.plugin._record_handshake_upsert(self.plugin._build_handshake_entry(str(self.capture), set()))
+        self.plugin._record_handshake_upsert(self.plugin._build_handshake_entry(str(self.capture)))
         with patch.object(self.plugin, '_broadcast_event') as broadcast:
             response = self.signed('handshake/add-gps', 'POST', json.dumps(dict(filename=self.capture.name, gps=self.gps())), self.csrf_headers())
         self.assertEqual(response.status_code, 200, response.json)
@@ -185,16 +185,15 @@ class PhoneGPSTests(ConfigurationTestCase):
     def test_native_sidecar_arriving_after_capture_refreshes_the_index(self):
         self.post()
         self.attach()
-        with patch.object(self.plugin, '_get_potfile_path', return_value='/missing'):
-            initial = self.plugin._list_handshakes()[0]
-            self.assertEqual(initial['gps']['source'], 'iphone')
-            native = Path(self.plugin._gps_path_for_pcap(str(self.capture)))
-            native.write_text('{"Latitude":43,"Longitude":4,"Timestamp":"2026-11-18T12:00:00Z"}')
-            self.now += 31
-            with patch.object(self.plugin, '_broadcast_event') as broadcast:
-                result = self.plugin._list_handshakes()[0]
-            self.assertEqual(result['gps']['latitude'], 43)
-            broadcast.assert_called_once_with('handshake_updated', {'filename': self.capture.name})
+        initial = self.plugin._list_handshakes()[0]
+        self.assertEqual(initial['gps']['source'], 'iphone')
+        native = Path(self.plugin._gps_path_for_pcap(str(self.capture)))
+        native.write_text('{"Latitude":43,"Longitude":4,"Timestamp":"2026-11-18T12:00:00Z"}')
+        self.now += 31
+        with patch.object(self.plugin, '_broadcast_event') as broadcast:
+            result = self.plugin._list_handshakes()[0]
+        self.assertEqual(result['gps']['latitude'], 43)
+        broadcast.assert_called_once_with('handshake_updated', {'filename': self.capture.name})
 
     def test_received_positions_and_successful_handshake_writes_are_logged(self):
         with self.assertLogs(level='INFO') as received:
@@ -239,9 +238,9 @@ class PhoneGPSTests(ConfigurationTestCase):
         self.assertEqual(latest['gps'], indexed['gps'])
 
     def test_recapture_refreshes_old_metadata_before_selecting_gps(self):
-        meta_path = Path(self.plugin._meta_path_for_pcap(str(self.capture)))
+        meta_path = self.capture.with_suffix('.meta.pwnagotchlink.json')
         meta_path.write_text(json.dumps({'captured_at': self.now - 100000, 'session': 1, 'ssid': 'Freebox'}))
-        before = self.plugin._build_handshake_entry(str(self.capture), set())
+        before = self.plugin._build_handshake_entry(str(self.capture))
         self.post()
         self.plugin.HANDSHAKE_EVENT_DELAY = 0
         with patch.object(self.plugin, '_broadcast_event') as broadcast, \
@@ -250,7 +249,8 @@ class PhoneGPSTests(ConfigurationTestCase):
         event = broadcast.call_args.args[1]['handshake']
         self.assertEqual(event['id'], before['id'])
         self.assertEqual(event['captured_at'], self.now)
-        self.assertEqual(event['session'], self.plugin._session_id)
+        self.assertNotIn('session', event)
+        self.assertEqual(json.loads(meta_path.read_text())['session'], 1)
         self.assertEqual(event['gps']['source'], 'iphone')
 
     def test_live_activity_reports_phone_freshness_without_refreshing_an_old_measurement(self):
