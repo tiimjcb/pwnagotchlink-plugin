@@ -72,9 +72,8 @@ class ClockSyncTests(ConfigurationTestCase):
             setter.assert_not_called()
 
     def test_challenges_bounded_and_wrong_method_rejected(self):
-        for _ in range(64):
-            self.challenge()
-        with self.app.test_request_context(method='GET'):
-            self.assertEqual(self.plugin._handle_clock_request('clock/challenge', request)[1], 429)
+        previous = [self.challenge() for _ in range(64)]
+        newest = self.challenge()
+        self.assertEqual(list(self.plugin._clock_challenges), previous[1:] + [newest])
         with self.app.test_request_context(method='GET'):
             self.assertEqual(self.plugin._handle_clock_request('clock/sync', request)[1], 405)

@@ -8,6 +8,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from flask import request
 from configuration_support import ConfigurationTestCase
 from test_capture_metadata import capture
 
@@ -41,6 +42,21 @@ class SnapshotResourceTests(ConfigurationTestCase):
             self.assertEqual(len(last["handshakes"]), 500)
             self.assertEqual(last["handshakes"][-1]["filename"], "0")
             self.assertFalse(last["has_more"])
+
+    def test_close_unstarted_stream_releases_slot_once(self):
+        for limit, create in [(4, self.plugin._stream_response),
+                              (2, lambda: self.plugin._logs_stream_response(request))]:
+            with self.app.test_request_context(method="HEAD"):
+                responses = [create() for _ in range(limit)]
+                self.assertEqual(create()[1], 429)
+                responses[-1].close()
+                responses[-1].close()
+                replacement = create()
+                self.assertEqual(replacement.status_code, 200)
+                self.assertEqual(create()[1], 429)
+                replacement.close()
+                for response in reversed(responses[:-1]):
+                    response.close()
 
     def test_native_notifications_are_targeted_and_idempotent(self):
         path = self.folder / "Example_aabbccddeeff.pcapng"
