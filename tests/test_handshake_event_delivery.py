@@ -195,26 +195,6 @@ class HandshakeEventDeliveryTests(unittest.TestCase):
             self.plugin._record_handshake_upsert.side_effect = record
             self.plugin._publish_handshake_event(1, name, 'Fixture', wait=False)
 
-    def test_background_reconciliation_does_not_hold_the_live_state_lock(self):
-        import threading
-        entered = threading.Event()
-        release = threading.Event()
-        finished = threading.Event()
-        def reconcile():
-            entered.set()
-            release.wait(2)
-            finished.set()
-        self.plugin._synchronize_handshake_index = reconcile
-        try:
-            self.plugin._schedule_handshake_reconciliation()
-            self.assertTrue(entered.wait(1))
-            self.assertTrue(self.plugin._lock.acquire(timeout=0.1))
-            self.plugin._lock.release()
-            self.plugin._schedule_handshake_reconciliation()  # Coalesces another subscriber's request.
-        finally:
-            release.set()
-            self.assertTrue(finished.wait(1))
-
     def test_unchanged_indexed_captures_do_not_get_reanalyzed_after_cache_eviction(self):
         with tempfile.TemporaryDirectory() as directory:
             plugin = module.PwnagotchLink()
@@ -224,7 +204,7 @@ class HandshakeEventDeliveryTests(unittest.TestCase):
             Path(directory, name).write_bytes(capture())
             plugin._synchronize_handshake_index(force=True)
             plugin._capture_metadata_cache.clear()
-            # Force the periodic reconciliation branch, without forcing a full rebuild.
+            # Simulate a missing completion marker without invalidating the metadata version.
             with closing(plugin._open_handshake_sync_store()) as connection, connection:
                 plugin._set_sync_state_value(connection, 'handshake_last_reconcile_at', 0)
             with patch.object(plugin, '_build_handshake_entry', wraps=plugin._build_handshake_entry) as build:

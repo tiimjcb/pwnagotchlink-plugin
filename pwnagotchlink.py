@@ -1,3 +1,4 @@
+from array import array
 import ast
 import base64
 import copy
@@ -11,6 +12,8 @@ import os
 import queue
 import re
 import secrets
+import select
+import sys
 import shutil
 import socket
 import sqlite3
@@ -69,6 +72,43 @@ if not _HOST_SUPPORTED:
                     MIN_PWNAGOTCHI_VERSION, _HOST_VERSION or "unknown")
 
 
+class _SnapshotPages:
+    """Immutable JSON rows in an anonymous private file. Only offsets stay in Python."""
+    def __init__(self, directory):
+        self.file = tempfile.TemporaryFile(dir=directory)
+        self.offsets = array("Q", [0])
+        self.lock = threading.Lock()
+
+    def append(self, raw):
+        self.file.write(raw.encode("utf-8"))
+        self.offsets.append(self.file.tell())
+
+    def __len__(self):
+        return len(self.offsets) - 1
+
+    def __getitem__(self, page):
+        if isinstance(page, int):
+            index = page if page >= 0 else len(self) + page
+            if not 0 <= index < len(self):
+                raise IndexError(page)
+            return self[index:index + 1][0]
+        start, stop, step = page.indices(len(self))
+        if step != 1:
+            return [self[i] for i in range(start, stop, step)]
+        if stop <= start:
+            return []
+        with self.lock:
+            self.file.seek(self.offsets[start])
+            raw = self.file.read(self.offsets[stop] - self.offsets[start])
+        base = self.offsets[start]
+        return [PwnagotchLink._public_handshake_payload(raw[self.offsets[i]-base:self.offsets[i+1]-base])
+                for i in range(start, stop)]
+
+    def __del__(self):
+        if hasattr(self, "file"):
+            self.file.close()
+
+
 # Plugin.__init_subclass__ creates and registers the instance before on_loaded.
 # On unsupported hosts do not invoke the loader or register any callback.
 class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
@@ -91,6 +131,8 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
     SUBSCRIBER_QUEUE_SIZE = 64
     RESTART_DELAY = 1.5
     HANDSHAKE_EVENT_DELAY = 1.0
+    GPS_RECHECK_OFFSETS = (2, 5, 10, 20, 40, 60, 90)
+    GPS_RECHECK_LIMIT = 256
     HANDSHAKE_EVENT_RETRY_ATTEMPTS = 3
     SYSTEM_METRICS_EVENT = "system_metrics_update"
     LOG_DOWNLOAD_MAX_BYTES = 256 * 1024
@@ -150,6 +192,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
     )
     IDENTITY_PATH = "/etc/pwnagotchi/pwnagotchlink.identity.json"
     SYNC_DB_PATH = "/etc/pwnagotchi/pwnagotchlink.sync.sqlite3"
+    SNAPSHOT_IDLE_SECONDS = 120
     HANDSHAKE_CHANGES_DEFAULT_LIMIT = 200
     HANDSHAKE_CHANGES_MAX_LIMIT = 500
     HANDSHAKE_CHANGES_RETENTION = 10000
@@ -191,6 +234,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         self._lock = threading.RLock()
         self._handshake_sync_lock = threading.RLock()
         self._handshake_snapshots = {}
+        self._snapshot_timer = None
         self._handshake_snapshot_job = None
         self._handshake_reconcile_lock = threading.Lock()
         self._sync_store_init_lock = threading.RLock()
@@ -198,8 +242,6 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         self._backend_handshake_running = False
         self._backend_handshake_pending = None
         self._capture_metadata_lock = threading.RLock()
-        self._handshake_reconcile_running = False
-        self._next_handshake_reconcile_at = 0.0
 
         self._gps_lock = threading.Lock()
         self._gps_stream_sample_at = 0.0
@@ -230,6 +272,10 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         self._subscribers = {}
         self._next_subscriber_id = 1
         self._handshake_event_timers = set()
+        self._gps_rechecks = OrderedDict()
+        self._gps_recheck_condition = threading.Condition(self._lock)
+        self._gps_watch_stop = None
+        self._gps_recheck_running = False
 
         self._last_ui_state = None
         self._activity = self.ACTIVITY_SCANNING
@@ -245,7 +291,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         self._recent_nonces = {}
         self._clock_challenges = {}
         self._sync_store_initialized_path = None
-        self._handshake_count_fingerprint = None
+        self._handshake_count_epoch = object()
         self._handshake_count_cache = None
         self._capture_metadata_cache = OrderedDict()
 
@@ -266,6 +312,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
     def on_ready(self, agent):
         """Attach the running agent and initialize optional hardware integrations."""
         self._agent = agent
+        self._start_gps_watch()
         self._init_pisugar()
         self._start_battery_monitor()
         self._set_activity(self.ACTIVITY_SCANNING)
@@ -294,8 +341,17 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         with self._lock:
             subscribers = list(self._subscribers.items())
             self._subscribers.clear()
+            self._handshake_snapshots.clear()
+            if self._snapshot_timer:
+                self._snapshot_timer.cancel()
+                self._snapshot_timer = None
             handshake_timers = list(self._handshake_event_timers)
             self._handshake_event_timers.clear()
+            if self._gps_watch_stop is not None:
+                os.close(self._gps_watch_stop)  # EOF wakes the blocked worker.
+                self._gps_watch_stop = None
+            self._gps_rechecks.clear()
+            self._gps_recheck_condition.notify_all()
             self._backend_handshake_pending = None
 
         for timer in handshake_timers:
@@ -532,13 +588,175 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             # the writer lock so this older snapshot never replaces that update.
             with self._handshake_sync_lock:
                 current = self._build_handshake_entry(capture_path, analyze_capture=False)
-                self._record_handshake_upsert(current)
+                revision = self._record_handshake_upsert(current)
+            gps = current.get("gps")
+            # A native file may have landed between the live event and the commit.
+            if (revision and gps and gps != handshake.get("gps") and gps.get("source") not in ("manual", "iphone")
+                    and self._capture_delivery_is_current(filename, capture_token)):
+                self._broadcast_event("handshake_gps_updated", {"filename": filename, "gps": gps})
+            if capture_token and (not gps or gps.get("source") == "iphone"):
+                self._schedule_gps_recheck(filename, capture_token, fingerprint)
         except FileNotFoundError:
             pass
         except Exception:
             # A sync-index failure must not suppress live capture delivery or backend notification.
             logging.exception("[pwnagotchlink] failed indexing new_handshake for %s", filename)
         self._queue_backend_handshake(handshake)
+
+    def _start_gps_watch(self):
+        """One Linux directory watch, no initial enumeration or external package."""
+        if not sys.platform.startswith("linux"):
+            return
+        with self._lock:
+            if self._gps_watch_stop is not None or self._handshake_shutdown.is_set():
+                return
+            fd = stop = wake = -1
+            try:
+                import ctypes
+                libc = ctypes.CDLL(None, use_errno=True)
+                directory = self._get_handshakes_dir()
+                fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+                # linux/inotify.h: CLOSE_WRITE, MOVED_TO, DELETE_SELF, MOVE_SELF
+                mask = 0x008 | 0x080 | 0x400 | 0x800
+                if fd < 0 or libc.inotify_add_watch(fd, os.fsencode(directory), mask) < 0:
+                    raise OSError(ctypes.get_errno(), "cannot watch GPS directory")
+                stop, wake = os.pipe()
+                threading.Thread(target=self._watch_gps, args=(directory, fd, stop),
+                                 name="GPSDirectory", daemon=True).start()
+                self._gps_watch_stop = wake
+            except (ImportError, AttributeError, OSError, RuntimeError):
+                for descriptor in (fd, stop, wake):
+                    if descriptor >= 0:
+                        os.close(descriptor)
+                logging.warning("[pwnagotchlink] inotify unavailable, using bounded GPS checks", exc_info=True)
+
+    def _watch_gps(self, directory, fd, stop):
+        try:
+            poll = select.poll()
+            poll.register(fd, select.POLLIN)
+            poll.register(stop, select.POLLIN)
+            while not self._handshake_shutdown.is_set():
+                events = dict(poll.poll())
+                if stop in events or events.get(fd) != select.POLLIN:
+                    return
+                if not self._gps_notifications(directory, os.read(fd, 65536)):
+                    return
+        except Exception:
+            logging.exception("[pwnagotchlink] GPS directory watch failed")
+        finally:
+            os.close(fd)
+            os.close(stop)
+            with self._lock:
+                if self._gps_watch_stop is not None:
+                    os.close(self._gps_watch_stop)
+                    self._gps_watch_stop = None
+                    logging.warning("[pwnagotchlink] GPS watch lost, using bounded GPS checks")
+
+    def _gps_notifications(self, directory, data):
+        names = set()
+        offset = 0
+        while offset < len(data):
+            _, mask, _, size = struct.unpack_from("=iIII", data, offset)
+            offset += 16
+            name = os.fsdecode(data[offset:offset + size].split(b"\0", 1)[0])
+            offset += size
+            if mask & (0x400 | 0x800 | 0x8000):  # directory removed, moved or watch ignored
+                return False
+            if mask & 0x4000:
+                logging.warning("[pwnagotchlink] inotify overflow, Force Full Sync needed for missed GPS edits")
+            if mask & 0x088 and name.endswith(self.GPS_SUFFIX) and not mask & 0x40000000:
+                names.add(name[:-len(self.GPS_SUFFIX)])
+        if names and directory != self._get_handshakes_dir():
+            return False
+        for stem in names:
+            if self._handshake_shutdown.is_set():
+                return False
+            if stem in ("", ".", "..") or os.path.basename(stem) != stem:
+                continue
+            for ext in (".pcapng", ".pcap"):
+                path = os.path.join(directory, stem + ext)
+                fingerprint = self._path_fingerprint(path)
+                if fingerprint and not os.path.islink(path):
+                    try:
+                        self._refresh_late_gps(stem + ext, None, fingerprint)
+                    except Exception:
+                        logging.exception("[pwnagotchlink] failed refreshing indexed GPS")
+                    break
+        return True
+
+    def _schedule_gps_recheck(self, filename, token, fingerprint):
+        """One short-lived worker for recent entries, independent of SSE subscribers."""
+        with self._gps_recheck_condition:
+            if self._gps_watch_stop is not None or not self._capture_delivery_is_current(filename, token):
+                return
+            self._gps_rechecks[filename] = (time.monotonic(), 0, token, fingerprint)
+            self._gps_rechecks.move_to_end(filename)
+            if len(self._gps_rechecks) > self.GPS_RECHECK_LIMIT:
+                self._gps_rechecks.popitem(last=False)
+            if not self._gps_recheck_running:
+                threading.Thread(target=self._run_gps_rechecks, name="LateGPS", daemon=True).start()
+                self._gps_recheck_running = True
+            self._gps_recheck_condition.notify()
+
+    def _run_gps_rechecks(self):
+        def deadline(name):
+            started, attempt, _, _ = self._gps_rechecks[name]
+            return started + self.GPS_RECHECK_OFFSETS[attempt]
+
+        while True:
+            with self._gps_recheck_condition:
+                if not self._gps_rechecks or self._handshake_shutdown.is_set():
+                    self._gps_recheck_running = False
+                    return
+                name = min(self._gps_rechecks, key=deadline)
+                delay = deadline(name) - time.monotonic()
+                if delay > 0:
+                    self._gps_recheck_condition.wait(delay)
+                    continue
+                pending = self._gps_rechecks[name]
+                started, attempt, token, fingerprint = pending
+            try:
+                finished = self._refresh_late_gps(name, token, fingerprint)
+            except Exception:
+                logging.exception("[pwnagotchlink] late GPS check failed for %s", name)
+                finished = False
+            with self._gps_recheck_condition:
+                if self._gps_rechecks.get(name) is not pending:
+                    continue  # Replaced, evicted or unloaded during the read.
+                if finished or attempt + 1 >= len(self.GPS_RECHECK_OFFSETS):
+                    del self._gps_rechecks[name]
+                else:
+                    self._gps_rechecks[name] = (started, attempt + 1, token, fingerprint)
+
+    def _refresh_late_gps(self, filename, token, fingerprint):
+        """Patch only an existing, unchanged index row. Retry partial sidecar writes."""
+        path = os.path.join(self._get_handshakes_dir(), filename)
+        if not self._capture_delivery_is_current(filename, token):
+            return True
+        native = self._gps_path_for_pcap(path)
+        if not os.path.isfile(native) or os.path.islink(native):
+            return False
+        with self._handshake_sync_lock:
+            if not self._capture_delivery_is_current(filename, token) or self._path_fingerprint(path) != fingerprint:
+                return True
+            item = self._indexed_capture_fields(path)
+            if not item:
+                return False
+            if (item.get("gps") or {}).get("source") == "manual":
+                return True
+            sidecars = self._handshake_sidecar_fingerprint(path)
+            gps = self._read_handshake_gps(path, item["captured_at"])
+            if not gps or gps.get("source") == "iphone" or sidecars != self._handshake_sidecar_fingerprint(path):
+                return False
+            if gps == item.get("gps"):
+                return True
+            if self._path_fingerprint(path) != fingerprint or not self._capture_delivery_is_current(filename, token):
+                return True
+            item["gps"] = gps
+            revision = self._record_handshake_upsert(item, capture_fingerprint=fingerprint, sidecar_fingerprint=sidecars)
+        if revision and self._capture_delivery_is_current(filename, token):
+            self._broadcast_event("handshake_gps_updated", {"filename": filename, "gps": gps})
+        return bool(revision)
 
     # -------------------------------------------------------------------------
     # WEBHOOKS
@@ -706,6 +924,14 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 except Exception:
                     logging.exception("[pwnagotchlink] handshake snapshot unavailable")
                     return self._json_response({"ok": False, "error": "sync_store_unavailable"}), 503
+                if isinstance(handshakes, _SnapshotPages):
+                    def legacy_stream():
+                        header = self._with_ts({"ok": True, "sync_cursor": cursor, "sync_generation": generation})
+                        yield json.dumps(header)[:-1] + ',"handshakes":['
+                        for start in range(0, len(handshakes), 250):
+                            yield ("," if start else "") + json.dumps(handshakes[start:start + 250])[1:-1]
+                        yield "]}"
+                    return Response(legacy_stream(), mimetype="application/json")
                 return self._json_response({
                     "ok": True,
                     "handshakes": handshakes,
@@ -2689,7 +2915,6 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 yield self._format_sse(self.SYSTEM_METRICS_EVENT, self._build_system_metrics_state())
 
                 next_gps_at = time.monotonic() + 3
-                next_reconcile_at = time.monotonic() + self.HANDSHAKE_RECONCILE_INTERVAL
                 next_metrics_at = time.monotonic() + self.SSE_SYSTEM_METRICS_INTERVAL
                 next_keepalive_at = time.monotonic() + self.SSE_KEEPALIVE_INTERVAL
 
@@ -2698,9 +2923,6 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                     if now >= next_gps_at:
                         self._publish_receiver_gps_if_changed()
                         next_gps_at = now + 3
-                    if now >= next_reconcile_at:
-                        self._schedule_handshake_reconciliation()
-                        next_reconcile_at = now + self.HANDSHAKE_RECONCILE_INTERVAL
                     if now >= next_metrics_at:
                         yield self._format_sse(
                             self.SYSTEM_METRICS_EVENT,
@@ -3527,6 +3749,8 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 descriptor, temporary = tempfile.mkstemp(prefix=".pwnagotchlink-gps-", dir=os.path.dirname(capture_path))
                 with os.fdopen(descriptor, "w", encoding="utf-8") as target:
                     json.dump(self._gps_payload_for_sidecar(gps), target, allow_nan=False)
+                    target.flush()
+                    os.fsync(target.fileno())
                 os.replace(temporary, self._link_gps_path(capture_path))
             finally:
                 if temporary is not None and os.path.exists(temporary):
@@ -3818,6 +4042,8 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             if owns_connection:
                 self._prune_handshake_changes(connection)
                 connection.commit()
+                if existing is None:
+                    self._invalidate_handshake_count()
             return revision
         except Exception:
             if owns_connection and connection is not None:
@@ -3858,6 +4084,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             if owns_connection:
                 self._prune_handshake_changes(connection)
                 connection.commit()
+                self._invalidate_handshake_count()
             return int(cursor.lastrowid)
         except Exception:
             if owns_connection and connection is not None:
@@ -3879,31 +4106,10 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         if cutoff > 0:
             connection.execute("DELETE FROM handshake_changes WHERE revision <= ?", (cutoff,))
 
-    def _schedule_handshake_reconciliation(self):
-        """Keep disk/SQLite reconciliation off the SSE generator and its heartbeat deadlines."""
-        with self._lock:
-            now = time.monotonic()
-            if self._handshake_reconcile_running or now < self._next_handshake_reconcile_at:
-                return
-            self._handshake_reconcile_running = True
-            self._next_handshake_reconcile_at = now + self.HANDSHAKE_RECONCILE_INTERVAL
-
-        def reconcile():
-            try:
-                self._synchronize_handshake_index()
-            except Exception:
-                logging.exception("[pwnagotchlink] background handshake reconciliation failed")
-            finally:
-                with self._lock:
-                    self._handshake_reconcile_running = False
-
-        worker = threading.Thread(target=reconcile, name="HandshakeReconcile", daemon=True)
-        try:
-            worker.start()
-        except Exception:
-            with self._lock:
-                self._handshake_reconcile_running = False
-            raise
+    def _handshake_index_ready(self, connection):
+        # Live upserts alone do not prove the initial directory walk completed.
+        return (bool(self._safe_int(self._sync_state_value(connection, "handshake_last_reconcile_at")))
+                and self._sync_state_value(connection, "capture_metadata_version") == self.CAPTURE_METADATA_VERSION)
 
     @staticmethod
     def _index_fingerprints(connection):
@@ -3921,10 +4127,11 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         """Analyze outside SQLite/live locks; serialize only the short commit phase."""
         if not self._handshake_reconcile_lock.acquire(blocking=wait):
             with closing(self._open_handshake_sync_store()) as connection:
-                ready = self._sync_state_value(connection, "handshake_last_reconcile_at") is not None
+                ready = self._handshake_index_ready(connection)
             if force or not ready:
                 raise RuntimeError("handshake reconciliation is already running")
             return
+        prepared = None
         updated_captures = []
         started = time.monotonic()
         scanned = 0
@@ -3936,15 +4143,13 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             handshake_dir = self._get_handshakes_dir()
             with closing(self._open_handshake_sync_store()) as connection, connection:
                 connection.execute("BEGIN")
-                previous_fingerprint = self._sync_state_value(connection, "handshake_dir_fingerprint")
-                last_reconcile_at = self._safe_int(self._sync_state_value(connection, "handshake_last_reconcile_at")) or 0
+                if not force and self._handshake_index_ready(connection):
+                    return
                 metadata_needs_upgrade = self._sync_state_value(connection, "capture_metadata_version") != self.CAPTURE_METADATA_VERSION
             fingerprint_json = json.dumps(self._path_fingerprint(handshake_dir), sort_keys=True)
-            scan = (force or fingerprint_json != previous_fingerprint or metadata_needs_upgrade
-                    or self._now_ts() - last_reconcile_at >= self.HANDSHAKE_RECONCILE_INTERVAL)
-            if not scan:
-                return
-            prepared = []
+            # Spill large first imports instead of keeping every decoded entry.
+            prepared = tempfile.SpooledTemporaryFile(max_size=512 * 1024, dir=os.path.dirname(self.SYNC_DB_PATH))
+            prepared_count = 0
             dirty = False
             missing = []
             # Both streams use binary filename order. Keep only a page of fingerprints,
@@ -3952,7 +4157,13 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             with closing(self._open_handshake_sync_store()) as reader:
                 rows = self._index_fingerprints(reader)
                 old = next(rows, None)
-                for scanned, capture_path in enumerate(self._capture_paths(handshake_dir), 1):
+                paths = self._capture_paths(handshake_dir)
+                self._advance_snapshot_progress("scanning", 0, len(paths))
+                next_report = time.monotonic() + 0.5
+                for scanned, capture_path in enumerate(paths, 1):
+                    if scanned > 1 and time.monotonic() >= next_report:
+                        self._advance_snapshot_progress("scanning", scanned - 1, len(paths))
+                        next_report = time.monotonic() + 0.5
                     if scanned % 1000 == 0:
                         logging.debug("[pwnagotchlink] reconciliation progress scanned=%d analyzed=%d elapsed=%.2fs",
                                      scanned, analyzed, time.monotonic() - started)
@@ -3967,7 +4178,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                         prior = old
                         old = next(rows, None)
                     same_file = prior is not None and prior["capture_fingerprint"] == json.dumps(fingerprint, sort_keys=True)
-                    if not force and not metadata_needs_upgrade and same_file and prior["sidecar_fingerprint"] == sidecars:
+                    if not metadata_needs_upgrade and same_file and prior["sidecar_fingerprint"] == sidecars:
                         continue
                     try:
                         analyzed += 1
@@ -3980,7 +4191,9 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                                 indexed = self._indexed_capture_fields(capture_path, row)
                         item = self._build_handshake_entry(capture_path, indexed=indexed)
                         if item is not None:
-                            prepared.append((item, fingerprint, sidecars, prior is not None))
+                            record = (item, fingerprint, sidecars, prior is not None)
+                            prepared.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")
+                            prepared_count += 1
                     except FileNotFoundError:
                         dirty = True  # Capture removed while scanning; recheck the directory next time.
                 if old is not None:
@@ -3989,7 +4202,12 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
 
             with self._handshake_sync_lock, closing(self._open_handshake_sync_store()) as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
-                for item, fingerprint, sidecars, existed in prepared:
+                self._advance_snapshot_progress("indexing", 0, prepared_count)
+                prepared.seek(0)
+                for position, raw in enumerate(prepared, 1):
+                    item, fingerprint, sidecars, existed = json.loads(raw)
+                    if position > 1 and position % 25 == 1:
+                        self._advance_snapshot_progress("indexing", position - 1, prepared_count)
                     capture_path = os.path.join(handshake_dir, item["filename"])
                     if (fingerprint != (self._path_fingerprint(capture_path) or {})
                             or sidecars != self._handshake_sidecar_fingerprint(capture_path)):
@@ -4012,6 +4230,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 self._set_sync_state_value(connection, "handshake_last_reconcile_at", self._now_ts())
                 self._set_sync_state_value(connection, "capture_metadata_version", self.CAPTURE_METADATA_VERSION)
                 self._prune_handshake_changes(connection)
+            self._invalidate_handshake_count()
             if upserts or deletions:
                 logging.info("[pwnagotchlink] handshake index updated: upserts=%d deleted=%d scanned=%d elapsed=%.2fs",
                              upserts, deletions, scanned, time.monotonic() - started)
@@ -4019,6 +4238,8 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 self._broadcast_event("handshake_updated", {"filename": filename})
         finally:
             self._handshake_reconcile_lock.release()
+            if prepared is not None:
+                prepared.close()
             logging.debug("[pwnagotchlink] reconciliation released scanned=%d analyzed=%d elapsed=%.2fs",
                          scanned, analyzed, time.monotonic() - started)
 
@@ -4038,12 +4259,59 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             self._synchronize_handshake_index(force=force)
         with closing(self._open_handshake_sync_store()) as connection, connection:
             connection.execute("BEGIN")
-            rows = connection.execute("SELECT payload_json FROM handshake_index").fetchall()
+            total = connection.execute("SELECT COUNT(*) FROM handshake_index").fetchone()[0]
             cursor = int(connection.execute("SELECT COALESCE(MAX(revision), 0) FROM handshake_changes").fetchone()[0])
             generation = self._sync_state_value(connection, "sync_generation")
-        handshakes = [self._public_handshake_payload(row["payload_json"]) for row in rows]
-        handshakes.sort(key=lambda item: (item.get("captured_at") or 0, item.get("filename") or ""), reverse=True)
+            if wait:
+                self._advance_snapshot_progress("preparing", 0, total)
+            # Sort only keys and rowids, not the full JSON blobs. CROSS JOIN keeps
+            # the ordered key stream outside the primary-key lookup.
+            try:
+                connection.execute("SELECT json_extract('{}', '$.captured_at')")
+            except sqlite3.OperationalError:
+                connection.create_function("json_extract", 2, lambda raw, _: json.loads(raw).get("captured_at"))
+            rows = connection.execute("""
+                SELECT h.payload_json FROM (
+                    SELECT rowid AS id FROM handshake_index
+                    ORDER BY COALESCE(json_extract(payload_json, '$.captured_at'), 0) DESC, filename DESC
+                    LIMIT -1
+                ) AS ordered CROSS JOIN handshake_index AS h ON h.rowid = ordered.id
+            """)
+            small = total <= 750
+            handshakes = [] if small else _SnapshotPages(os.path.dirname(self.SYNC_DB_PATH))
+            for position, row in enumerate(rows, 1):
+                raw = row["payload_json"]
+                handshakes.append(self._public_handshake_payload(raw) if small else raw)
+                if wait and position % 250 == 0:
+                    self._advance_snapshot_progress("preparing", position, total)
+            if not small:
+                handshakes.file.flush()
+        if wait:
+            self._advance_snapshot_progress("preparing", total, total)
         return handshakes, cursor, generation
+
+    def _expire_snapshots(self):
+        with self._lock:
+            self._snapshot_timer = None
+            now = time.monotonic()
+            self._handshake_snapshots = {key: value for key, value in self._handshake_snapshots.items()
+                                         if value[0] > now}
+            self._schedule_snapshot_expiry()
+
+    def _schedule_snapshot_expiry(self):
+        if self._snapshot_timer or not self._handshake_snapshots or self._handshake_shutdown.is_set():
+            return
+        deadline = min(value[0] for value in self._handshake_snapshots.values())
+        self._snapshot_timer = threading.Timer(max(1, deadline - time.monotonic()), self._expire_snapshots)
+        self._snapshot_timer.daemon = True
+        self._snapshot_timer.start()
+
+    def _advance_snapshot_progress(self, phase, completed, total):
+        # A poll alone is not progress. Only count work done by the active preparation.
+        job = self._handshake_snapshot_job
+        if job and job.get("worker") == threading.get_ident():
+            # Publish one immutable sample so a poll never mixes two phases.
+            job["sample"] = (job["sample"][0] + 1, phase, completed, total)
 
     def _prepare_handshake_snapshot(self, token, force):
         """One background preparation; HTTP requests only poll its result."""
@@ -4057,18 +4325,23 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 return self._json_response({"ok": False, "error": "sync_store_unavailable"}), 503
             if not job or job["error"]:
                 token = uuid.uuid4().hex
-                job = {"token": token, "error": False}
+                job = {"token": token, "error": False, "sample": (0, "waiting", 0, None)}
                 self._handshake_snapshot_job = job
 
                 def prepare():
+                    job["worker"] = threading.get_ident()
                     started = time.monotonic()
                     logging.info("[pwnagotchlink] full-sync preparation started force=%s", force)
                     try:
                         handshakes, cursor, generation = self._handshake_snapshot(force=force, wait=True)
                         with self._lock:
+                            if self._handshake_shutdown.is_set():
+                                self._handshake_snapshot_job = None
+                                return
                             while len(self._handshake_snapshots) >= 2:
                                 del self._handshake_snapshots[next(iter(self._handshake_snapshots))]
-                            self._handshake_snapshots[token] = (time.monotonic() + 300, handshakes, cursor, generation)
+                            self._handshake_snapshots[token] = (time.monotonic() + self.SNAPSHOT_IDLE_SECONDS, handshakes, cursor, generation)
+                            self._schedule_snapshot_expiry()
                             self._handshake_snapshot_job = None
                         logging.info("[pwnagotchlink] full-sync preparation finished files=%d elapsed=%.2fs", len(handshakes), time.monotonic() - started)
                     except Exception:
@@ -4081,7 +4354,21 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                     job["error"] = True
                     raise
             token = job["token"]
-        return self._json_response({"ok": True, "preparing": True, "handshakes": [], "snapshot_token": token}), 202
+        progress, phase, completed, total = job["sample"]
+        return self._json_response({"ok": True, "preparing": True, "handshakes": [],
+                                    "preparation_progress": progress, "preparation_phase": phase,
+                                    "preparation_completed": completed, "preparation_total": total,
+                                    "snapshot_token": token}), 202
+
+    @staticmethod
+    def _snapshot_page_size(total):
+        if total < 500:
+            return 25
+        if total < 1000:
+            return 50
+        if total < 10000:
+            return 250
+        return 750
 
     def _handle_handshake_snapshot_page(self, request):
         """Freeze a full snapshot once, then serve small slices without rescanning."""
@@ -4090,7 +4377,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         token = self._request_arg(request, "snapshot_token")
         started = time.monotonic()
         logging.debug("[pwnagotchlink] full-sync request offset=%s limit=%s continuation=%s", offset, limit, bool(token))
-        if limit is None or not 1 <= limit <= 200 or offset is None or offset < 0:
+        if limit is None or not 1 <= limit <= 750 or offset is None or offset < 0:
             return self._json_response({"ok": False, "error": "invalid_page"}), 400
         if str(self._request_arg(request, "prepare") or "").lower() == "true":
             force = str(self._request_arg(request, "force") or "").lower() in ("1", "true", "yes")
@@ -4115,27 +4402,36 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             except Exception:
                 logging.exception("[pwnagotchlink] handshake snapshot unavailable")
                 return self._json_response({"ok": False, "error": "sync_store_unavailable"}), 503
-            logging.info("[pwnagotchlink] full-sync snapshot ready files=%d unique_ids=%d cursor=%s elapsed=%.3fs",
-                         len(handshakes), len({item.get("id") for item in handshakes}), cursor, time.monotonic() - started)
+            logging.info("[pwnagotchlink] full-sync snapshot ready files=%d cursor=%s elapsed=%.3fs",
+                         len(handshakes), cursor, time.monotonic() - started)
             token = uuid.uuid4().hex
-            snapshot = (time.monotonic() + 300, handshakes, cursor, generation)
+            snapshot = (time.monotonic() + self.SNAPSHOT_IDLE_SECONDS, handshakes, cursor, generation)
             with self._lock:
                 # Only one phone is paired; retain at most two recent import attempts.
                 while len(self._handshake_snapshots) >= 2:
                     del self._handshake_snapshots[next(iter(self._handshake_snapshots))]
                 self._handshake_snapshots[token] = snapshot
+                self._schedule_snapshot_expiry()
         _, handshakes, cursor, generation = snapshot
         total = len(handshakes)
         if offset > total:
             return self._json_response({"ok": False, "error": "invalid_page"}), 400
+        if self._request_arg(request, "adaptive") == "true":
+            limit = self._snapshot_page_size(total)
         page = handshakes[offset:offset + limit]
+        if page:
+            with self._lock:
+                current = self._handshake_snapshots.get(token)
+                if current and current[1] is handshakes:
+                    self._handshake_snapshots[token] = (
+                        time.monotonic() + self.SNAPSHOT_IDLE_SECONDS, handshakes, cursor, generation)
         logging.debug("[pwnagotchlink] full-sync page offset=%d count=%d total=%d more=%s cursor=%s elapsed=%.3fs",
                      offset, len(page), total, offset + len(page) < total, cursor, time.monotonic() - started)
         if offset + len(page) == total:
             logging.info("[pwnagotchlink] full-sync last page served: files=%d cursor=%s", total, cursor)
         return self._json_response({
             "ok": True, "handshakes": page, "sync_cursor": cursor, "sync_generation": generation,
-            "snapshot_token": token, "total": total, "offset": offset,
+            "snapshot_token": token, "total": total, "offset": offset, "page_size": limit,
             "has_more": offset + len(page) < total,
         }), 200
 
@@ -4151,7 +4447,6 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         cursor = max(0, cursor or 0)
         limit = max(1, min(limit or self.HANDSHAKE_CHANGES_DEFAULT_LIMIT, self.HANDSHAKE_CHANGES_MAX_LIMIT))
         try:
-            self._synchronize_handshake_index(force=False)
             with closing(self._open_handshake_sync_store()) as connection, connection:
                 connection.execute("BEGIN")
                 bounds = connection.execute(
@@ -4162,7 +4457,8 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 max_revision = int(bounds["max_revision"])
                 generation = self._sync_state_value(connection, "sync_generation")
                 cursor_is_pruned = min_revision > 0 and cursor < min_revision - 1
-                reset_required = cursor != 0 and (cursor > max_revision or cursor_is_pruned)
+                reset_required = (not self._handshake_index_ready(connection)
+                                  or (cursor != 0 and (cursor > max_revision or cursor_is_pruned)))
                 if cursor == 0 and min_revision > 1:
                     reset_required = True
                 rows = [] if reset_required else connection.execute(
@@ -4970,25 +5266,25 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
 
         return None
 
-    def _get_handshakes_total(self):
-        """Return the capture count without rescanning an unchanged directory."""
-        try:
-            handshake_dir = self._get_handshakes_dir()
-            fingerprint = self._path_fingerprint(handshake_dir)
-            with self._lock:
-                if (
-                        fingerprint == self._handshake_count_fingerprint
-                        and self._handshake_count_cache is not None
-                ):
-                    return self._handshake_count_cache
+    def _invalidate_handshake_count(self):
+        self._handshake_count_epoch = object()
 
-            count = len(self._capture_paths(handshake_dir))
-            with self._lock:
-                self._handshake_count_fingerprint = fingerprint
-                self._handshake_count_cache = count
-            return count
+    def _get_handshakes_total(self):
+        """Use the committed index, or the host UI before the initial import."""
+        epoch = self._handshake_count_epoch
+        cached = self._handshake_count_cache
+        if cached and cached[0] is epoch:
+            return cached[1]
+        try:
+            if os.path.isfile(self.SYNC_DB_PATH):
+                with closing(self._open_handshake_sync_store()) as connection, connection:
+                    connection.execute("BEGIN")
+                    if self._handshake_index_ready(connection):
+                        count = connection.execute("SELECT COUNT(*) FROM handshake_index").fetchone()[0]
+                        self._handshake_count_cache = (epoch, count)
+                        return count
         except Exception:
-            logging.debug("[pwnagotchlink] handshake dir count failed", exc_info=True)
+            logging.debug("[pwnagotchlink] handshake index count failed", exc_info=True)
 
         try:
             (raw,) = self._read_ui_values("pwnd")

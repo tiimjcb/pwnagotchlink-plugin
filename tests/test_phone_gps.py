@@ -1,6 +1,7 @@
 from contextlib import closing
 import json
 import os
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -182,7 +183,61 @@ class PhoneGPSTests(ConfigurationTestCase):
                     self.assertEqual(response.json['error'], 'invalid_gps')
         self.assertFalse(Path(self.plugin._link_gps_path(str(self.capture))).exists())
 
-    def test_native_sidecar_arriving_after_capture_refreshes_the_index(self):
+    def test_partial_then_complete_native_gps_updates_one_row_and_delta_without_scan(self):
+        self.post()
+        self.plugin.HANDSHAKE_EVENT_DELAY = 0
+        self.plugin._handshake_snapshot()
+        self.addCleanup(self.plugin.on_unload, None)
+        native = Path(self.plugin._gps_path_for_pcap(str(self.capture)))
+        updated = threading.Event()
+        events = []
+
+        def observe(event, payload):
+            if event == 'handshake_gps_updated':
+                events.append(payload)
+                updated.set()
+
+        with patch.object(self.plugin, '_queue_backend_handshake'), \
+                patch.object(self.plugin, '_broadcast_event', side_effect=observe), \
+                patch.object(self.plugin, '_capture_paths', side_effect=AssertionError('unexpected scan')):
+            self.plugin.on_handshake(None, str(self.capture), {}, {})
+            initial, cursor, _ = self.plugin._handshake_snapshot()
+            self.assertEqual(initial[0]['gps']['source'], 'iphone')
+            native.write_text('{"Latitude":43,')
+            _, _, token, fingerprint = self.plugin._gps_rechecks[self.capture.name]
+            self.assertFalse(self.plugin._refresh_late_gps(self.capture.name, token, fingerprint))
+            self.assertFalse(events)
+            native.write_text('{"Latitude":43,"Longitude":4,"Timestamp":"2026-11-18T12:00:00Z"}')
+            with self.plugin._gps_recheck_condition:
+                self.monotonic += 3
+                self.plugin._gps_recheck_condition.notify()
+            self.assertTrue(updated.wait(1))
+            self.assertTrue(self.plugin._refresh_late_gps(self.capture.name, token, fingerprint))
+            delta = self.signed('handshakes/changes?cursor=' + str(cursor)).json
+            self.assertEqual(len(delta['changes']), 1)
+            gps = delta['changes'][0]['handshake']['gps']
+            self.assertEqual(gps['latitude'], 43)
+            self.assertEqual(events, [{'filename': self.capture.name, 'gps': gps}])
+
+    def test_late_gps_respects_manual_edit_and_ignores_replaced_capture(self):
+        self.plugin.HANDSHAKE_EVENT_DELAY = 0
+        self.addCleanup(self.plugin.on_unload, None)
+        with patch.object(self.plugin, '_queue_backend_handshake'):
+            self.plugin.on_handshake(None, str(self.capture), {}, {})
+        _, _, token, fingerprint = self.plugin._gps_rechecks[self.capture.name]
+        native = Path(self.plugin._gps_path_for_pcap(str(self.capture)))
+        native.write_text('{"Latitude":43,"Longitude":4}')
+        response = self.signed('handshake/set-location', 'POST', json.dumps({
+            'filename': self.capture.name, 'gps': {'latitude': 45, 'longitude': 2}
+        }), self.csrf_headers())
+        self.assertEqual(response.status_code, 200)
+        with patch.object(self.plugin, '_record_handshake_upsert') as write:
+            self.assertTrue(self.plugin._refresh_late_gps(self.capture.name, token, fingerprint))
+            self.capture.write_bytes(b'replacement')
+            self.assertTrue(self.plugin._refresh_late_gps(self.capture.name, token, fingerprint))
+            write.assert_not_called()
+
+    def test_force_refreshes_native_sidecar_arriving_after_capture(self):
         self.post()
         self.attach()
         initial = self.plugin._list_handshakes()[0]
@@ -191,7 +246,7 @@ class PhoneGPSTests(ConfigurationTestCase):
         native.write_text('{"Latitude":43,"Longitude":4,"Timestamp":"2026-11-18T12:00:00Z"}')
         self.now += 31
         with patch.object(self.plugin, '_broadcast_event') as broadcast:
-            result = self.plugin._list_handshakes()[0]
+            result = self.plugin._list_handshakes(force=True)[0]
         self.assertEqual(result['gps']['latitude'], 43)
         broadcast.assert_called_once_with('handshake_updated', {'filename': self.capture.name})
 
