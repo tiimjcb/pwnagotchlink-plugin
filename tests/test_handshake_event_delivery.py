@@ -1,5 +1,4 @@
 from contextlib import closing
-import json
 import os
 import tempfile
 import unittest
@@ -12,7 +11,6 @@ from test_capture_metadata import module, capture
 class HandshakeEventDeliveryTests(unittest.TestCase):
     def setUp(self):
         self.plugin = module.PwnagotchLink()
-        self.plugin._load_potfile_index = lambda: set()
         self.plugin._broadcast_event = Mock()
         self.plugin._queue_backend_handshake = Mock()
         self.plugin._record_handshake_upsert = Mock()
@@ -54,10 +52,10 @@ class HandshakeEventDeliveryTests(unittest.TestCase):
                 event = plugin._broadcast_event.call_args.args[1]
                 self.assertEqual(event['handshakes_session'], 2)
                 self.assertEqual(event['handshake']['id'], first['id'])
-                self.assertEqual(event['handshake']['captured_at'], 2000)
-                self.assertEqual(event['handshake']['session'], plugin._session_id)
-                meta = json.loads(Path(plugin._meta_path_for_pcap(str(path))).read_text())
-                self.assertEqual(meta['captured_at'], 2000)
+                self.assertEqual(event['handshake']['captured_at'], 1700000001.25 if append else 1700000003)
+                self.assertNotIn('session', event['handshake'])
+                self.assertNotIn('key_known', event['handshake'])
+                self.assertFalse(path.with_suffix('.meta.pwnagotchlink.json').exists())
 
     def test_in_place_recapture_invalidates_only_the_old_pending_delivery(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -105,7 +103,7 @@ class HandshakeEventDeliveryTests(unittest.TestCase):
                 with self.assertLogs(level='INFO') as logs:
                     plugin.on_handshake(None, str(path), {}, {})
                 messages = '\n'.join(logs.output)
-                self.assertIn('handshake metadata written: filename=' + name, messages)
+                self.assertIn('on_handshake accepted filename=' + name, messages)
                 self.assertIn('broadcasting new_handshake for ' + name, messages)
                 self.assertIn('gps=' + ('iphone' if gps else 'none'), messages)
 
@@ -134,7 +132,6 @@ class HandshakeEventDeliveryTests(unittest.TestCase):
             plugin = module.PwnagotchLink()
             plugin.SYNC_DB_PATH = str(Path(directory, 'sync.sqlite3'))
             plugin._get_handshakes_dir = lambda: directory
-            plugin._get_potfile_path = lambda: str(Path(directory, 'missing.potfile'))
             Path(directory, 'Fixture_aabbccddeeff.pcapng').write_bytes(capture())
             with self.assertLogs(level='INFO') as logs:
                 plugin._synchronize_handshake_index(force=True)
@@ -198,37 +195,16 @@ class HandshakeEventDeliveryTests(unittest.TestCase):
             self.plugin._record_handshake_upsert.side_effect = record
             self.plugin._publish_handshake_event(1, name, 'Fixture', wait=False)
 
-    def test_background_reconciliation_does_not_hold_the_live_state_lock(self):
-        import threading
-        entered = threading.Event()
-        release = threading.Event()
-        finished = threading.Event()
-        def reconcile():
-            entered.set()
-            release.wait(2)
-            finished.set()
-        self.plugin._synchronize_handshake_index = reconcile
-        try:
-            self.plugin._schedule_handshake_reconciliation()
-            self.assertTrue(entered.wait(1))
-            self.assertTrue(self.plugin._lock.acquire(timeout=0.1))
-            self.plugin._lock.release()
-            self.plugin._schedule_handshake_reconciliation()  # Coalesces another subscriber's request.
-        finally:
-            release.set()
-            self.assertTrue(finished.wait(1))
-
     def test_unchanged_indexed_captures_do_not_get_reanalyzed_after_cache_eviction(self):
         with tempfile.TemporaryDirectory() as directory:
             plugin = module.PwnagotchLink()
             plugin.SYNC_DB_PATH = str(Path(directory, 'sync.sqlite3'))
             plugin._get_handshakes_dir = lambda: directory
-            plugin._get_potfile_path = lambda: str(Path(directory, 'missing.potfile'))
             name = 'Fixture_aabbccddeeff.pcapng'
             Path(directory, name).write_bytes(capture())
             plugin._synchronize_handshake_index(force=True)
             plugin._capture_metadata_cache.clear()
-            # Force the periodic reconciliation branch, without forcing a full rebuild.
+            # Simulate a missing completion marker without invalidating the metadata version.
             with closing(plugin._open_handshake_sync_store()) as connection, connection:
                 plugin._set_sync_state_value(connection, 'handshake_last_reconcile_at', 0)
             with patch.object(plugin, '_build_handshake_entry', wraps=plugin._build_handshake_entry) as build:

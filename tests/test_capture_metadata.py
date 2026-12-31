@@ -115,7 +115,6 @@ class CaptureMetadataTests(unittest.TestCase):
             self.plugin.SYNC_DB_PATH = os.path.join(directory, 'index.sqlite3')
             self.plugin.options = {}
             self.plugin._get_handshakes_dir = lambda: directory
-            self.plugin._load_potfile_index = lambda **kwargs: set()
             self.plugin._broadcast_event = Mock()
             self.plugin._queue_backend_handshake = Mock()
             filename = 'Test_aabbccddeeff.pcapng'

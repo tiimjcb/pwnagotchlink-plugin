@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory() as temporary:
  root=Path(temporary); captures=root/'captures'; captures.mkdir()
  for index in range(args.captures): (captures/f'AP_{index:012x}.pcapng').write_bytes(data)
  plugin=module.PwnagotchLink(); plugin.SYNC_DB_PATH=str(root/'index.sqlite3')
- plugin._get_handshakes_dir=lambda:str(captures); plugin._get_potfile_path=lambda:str(root/'missing.potfile')
+ plugin._get_handshakes_dir=lambda:str(captures)
  tracemalloc.start(); started=time.perf_counter(); plugin._synchronize_handshake_index(); cold=time.perf_counter()-started
  peak=tracemalloc.get_traced_memory()[1]; tracemalloc.stop()
  with closing(plugin._open_handshake_sync_store()) as connection: cursor=connection.execute('SELECT MAX(revision) FROM handshake_changes').fetchone()[0]
